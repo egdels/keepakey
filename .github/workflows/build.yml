@@ -28,6 +28,7 @@ jobs:
           java-version: 25
           check-latest: true
           verify-signature: true
+      - uses: ./.github/actions/maven-central-mirror
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fakeroot xvfb libgtk-3-0
       - if: runner.os == 'Linux'
@@ -57,4 +58,5 @@ jobs:
           java-version: 25
           check-latest: true
           verify-signature: true
+      - uses: ./.github/actions/maven-central-mirror
       - run: ./gradlew :core:build :app:lintRelease :app:assembleDebug :app:assembleDebugAndroidTest

@@ -32,6 +32,7 @@ jobs:
   desktop:
     needs: version
     strategy:
+      fail-fast: false # one that fails can be started again without the others
       matrix:
         os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
@@ -46,6 +47,7 @@ jobs:
           java-version: 25
           check-latest: true
           verify-signature: true
+      - uses: ./.github/actions/maven-central-mirror
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fakeroot xvfb libgtk-3-0
       - if: runner.os == 'Linux'
@@ -71,6 +73,7 @@ jobs:
           java-version: 25
           check-latest: true
           verify-signature: true
+      - uses: ./.github/actions/maven-central-mirror
       - run: ./gradlew :core:build :app:lintRelease :app:assembleRelease
       - run: |
           version=$(sed -n 's/^appVersion=//p' gradle.properties)
