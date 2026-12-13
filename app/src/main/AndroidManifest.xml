@@ -27,6 +27,5 @@
             </intent-filter>
         </activity>
         <receiver android:name=".ClipboardCleaner" android:exported="false" />
-        <receiver android:name=".LockAlarm" android:exported="false" />
     </application>
 </manifest>

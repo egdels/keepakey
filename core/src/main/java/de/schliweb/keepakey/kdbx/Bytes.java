@@ -6,6 +6,8 @@ import java.nio.ByteOrder;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.concurrent.CancellationException;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -71,6 +73,19 @@ final class Bytes {
         }
     }
 
+    static void wipe(byte[]... all) {
+        for (byte[] one : all) {
+            Arrays.fill(one, (byte) 0);
+        }
+    }
+
+    /** To be called in whatever a hostile file can make long. */
+    static void checkCancelled() {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new CancellationException();
+        }
+    }
+
     static byte[] random(int count) {
         byte[] bytes = new byte[count];
         RANDOM.nextBytes(bytes);
@@ -92,9 +107,9 @@ final class Bytes {
     }
 
     static String hex(byte[] bytes) {
-        StringBuilder text = new StringBuilder();
+        StringBuilder text = new StringBuilder(2 * bytes.length);
         for (byte b : bytes) {
-            text.append(String.format("%02x", b));
+            text.append(Character.forDigit(b >> 4 & 15, 16)).append(Character.forDigit(b & 15, 16));
         }
         return text.toString();
     }

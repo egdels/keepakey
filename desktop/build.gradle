@@ -7,6 +7,7 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
     options.compilerArgs += ['-Xlint:all', '-Werror']
 }
+tasks.named('compileJava') { options.javaModuleVersion = project.version.toString() }
 
 // JavaFX is the only thing from outside the JDK in the app. Every file that the build downloads
 // has to have the checksum in gradle/verification-metadata.xml. JUnit only runs the tests.
@@ -63,6 +64,7 @@ def jvmOptions = [
     '-XX:MaxRAMPercentage=50',
     '-XX:+UseSerialGC',
     '-Dprism.cacheLayoutSize=0',
+    '-XX:SoftRefLRUPolicyMSPerMB=0', // or the XML parser would keep what it read last
     '--enable-native-access=javafx.graphics,de.schliweb.keepakey.desktop',
 ]
 application {
@@ -76,7 +78,8 @@ sourceSets.test.resources.srcDir '../core/src/test/resources'
 test {
     include '**/*Test.class', '**/*Trial.class'
     maxHeapSize = '2g'
-    jvmArgs '--enable-native-access=ALL-UNNAMED', '-XX:+UseSerialGC' // as in the app
+    jvmArgs '--enable-native-access=ALL-UNNAMED', '-XX:+UseSerialGC', // as in the app
+            '-XX:SoftRefLRUPolicyMSPerMB=0'
     testLogging { exceptionFormat = 'full' }
     // -Ptrial=<folder> also walks through the app's window and puts pictures there.
     if (project.hasProperty('trial')) {

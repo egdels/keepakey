@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -23,6 +24,10 @@ final class Nearness {
             System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win");
 
     private static final int FIXED_DISK = 3;
+
+    /** What Syncthing, Nextcloud and Dropbox leave in the folder they synchronise. */
+    private static final List<String> SYNCHRONISED =
+            List.of(".stfolder", ".sync_journal.db", ".nextcloudsync.log", ".dropbox");
 
     private Nearness() {}
 
@@ -39,6 +44,33 @@ final class Nearness {
         return isSame(store, Files.getFileStore(target))
                 && !isSame(store, home)
                 && !isInternalDisk(folder);
+    }
+
+    /**
+     * Whether both may be in what one synchronisation takes along: below the same folder of the
+     * user, or of a known service. Often they are not, so this is no reason to refuse it.
+     */
+    static boolean isMaybeNear(Path place, Path database) {
+        Path one = place.toAbsolutePath().normalize();
+        Path other = database.toAbsolutePath().normalize();
+        Path home = Path.of(System.getProperty("user.home"));
+        if (one.startsWith(home) && other.startsWith(home)) {
+            Path mine = home.relativize(one);
+            Path theirs = home.relativize(other);
+            if (mine.getNameCount() > 1
+                    && theirs.getNameCount() > 1
+                    && mine.getName(0).equals(theirs.getName(0))) {
+                return true;
+            }
+        }
+        for (Path at = other.getParent(); at != null; at = at.getParent()) {
+            for (String mark : SYNCHRONISED) {
+                if (one.startsWith(at) && Files.exists(at.resolve(mark))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** On Windows the same share may have a drive letter once and a network path once. */

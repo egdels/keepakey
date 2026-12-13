@@ -70,6 +70,7 @@ final class Argon2 {
             return argon2.finish(length);
         } finally {
             Arrays.fill(argon2.memory, 0);
+            Bytes.wipe(h0);
         }
     }
 

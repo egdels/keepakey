@@ -11,6 +11,7 @@ import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
@@ -36,6 +37,11 @@ final class Protection {
         MemorySegment page = Arena.global().allocate(PAGE, PAGE);
         lock(page);
         return page.asByteBuffer();
+    }
+
+    /** Whether the system lets this app have such a page at all. */
+    static boolean canLock() {
+        return lock(Arena.global().allocate(PAGE, PAGE));
     }
 
     /** Returns false if the system does not allow it. */
@@ -66,6 +72,7 @@ final class Protection {
     /** No debugger looks into the memory, and a crash does not write it to disk. */
     static void start() {
         if (!IS_MAC && !IS_LINUX) {
+            startWindows();
             return;
         }
         try (Arena arena = Arena.ofConfined()) {
@@ -104,6 +111,66 @@ final class Protection {
                                         .invokeExact(31, 0, MemorySegment.NULL, 0);
             }
         } catch (Throwable e) {
+            // goes on without
+        }
+    }
+
+    /**
+     * Other programs of the same user may no longer look into the memory, only end the app and wait
+     * for it. An administrator still can, and so can a program that is there before this one.
+     */
+    private static void startWindows() {
+        try (Arena arena = Arena.ofConfined()) {
+            SymbolLookup kernel = SymbolLookup.libraryLookup("kernel32", arena);
+            SymbolLookup security = SymbolLookup.libraryLookup("advapi32", arena);
+            MemorySegment place = arena.allocate(ADDRESS);
+            // The system may do everything, the owner only SYNCHRONIZE, PROCESS_TERMINATE and
+            // PROCESS_QUERY_LIMITED_INFORMATION.
+            int isMade =
+                    (int)
+                            LINKER.downcallHandle(
+                                            security.findOrThrow(
+                                                    "ConvertStringSecurityDescriptorTo"
+                                                            + "SecurityDescriptorW"),
+                                            FunctionDescriptor.of(
+                                                    JAVA_INT, ADDRESS, JAVA_INT, ADDRESS, ADDRESS))
+                                    .invokeExact(
+                                            arena.allocateFrom(
+                                                    "D:P(A;;0x1fffff;;;SY)(A;;0x101001;;;OW)",
+                                                    StandardCharsets.UTF_16LE),
+                                            1,
+                                            place,
+                                            MemorySegment.NULL);
+            if (isMade != 0) {
+                MemorySegment rights = place.get(ADDRESS, 0);
+                MemorySegment process =
+                        (MemorySegment)
+                                LINKER.downcallHandle(
+                                                kernel.findOrThrow("GetCurrentProcess"),
+                                                FunctionDescriptor.of(ADDRESS))
+                                        .invokeExact();
+                int unused =
+                        (int)
+                                LINKER.downcallHandle(
+                                                security.findOrThrow("SetKernelObjectSecurity"),
+                                                FunctionDescriptor.of(
+                                                        JAVA_INT, ADDRESS, JAVA_INT, ADDRESS))
+                                        .invokeExact(process, 4, rights);
+                MemorySegment unusedToo =
+                        (MemorySegment)
+                                LINKER.downcallHandle(
+                                                kernel.findOrThrow("LocalFree"),
+                                                FunctionDescriptor.of(ADDRESS, ADDRESS))
+                                        .invokeExact(rights);
+            }
+            // WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP): a report of a crash without the memory.
+            int unused =
+                    (int)
+                            LINKER.downcallHandle(
+                                            kernel.findOrThrow("WerSetFlags"),
+                                            FunctionDescriptor.of(JAVA_INT, JAVA_INT))
+                                    .invokeExact(1);
+        } catch (Throwable e) { // what a method handle may throw
             // goes on without
         }
     }

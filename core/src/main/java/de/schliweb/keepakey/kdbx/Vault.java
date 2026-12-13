@@ -49,6 +49,12 @@ public final class Vault {
 
     private static final String BAD_ID = "";
 
+    /**
+     * What links may bring into all entries together, in characters. Many links to a long text
+     * would fill the memory; those beyond that are shown as they are written.
+     */
+    private static final int MAX_LINKED = 8 << 20;
+
     /** No database is that large, but a file picked by mistake may be. */
     private static final int MAX_SIZE = 200 << 20;
 
@@ -160,23 +166,28 @@ public final class Vault {
     private void separateDoubles() {
         Node root = file.root.child("Root");
         if (root != null) {
-            separateDoubles(root, new HashSet<>());
+            separateDoubles(root, new HashSet<>(), new HashMap<>());
         }
     }
 
-    private static void separateDoubles(Node parent, Set<String> known) {
+    /** @param next the number to go on with for an id, as all before it are taken */
+    private static void separateDoubles(
+            Node parent, Set<String> known, Map<String, Integer> next) {
         for (Node node : parent.children) {
             boolean isGroup = node.name.equals("Group");
             if (!isGroup && !node.name.equals("Entry")) {
                 continue;
             }
             String id = node.text("UUID");
+            Bytes.checkCancelled();
             String free = id;
-            for (int number = 2; !known.add(node.name + free); number++) {
+            int number = next.getOrDefault(node.name + id, 2);
+            for (; !known.add(node.name + free); number++) {
                 byte[] hash = Bytes.sha256((id + " " + number).getBytes(StandardCharsets.UTF_8));
                 free = Base64.getEncoder().encodeToString(Arrays.copyOf(hash, 16));
             }
             if (!free.equals(id)) {
+                next.put(node.name + id, number);
                 node.set("UUID", free);
                 Node history = node.child("History");
                 for (Node old : history == null ? List.<Node>of() : history.children) {
@@ -184,7 +195,7 @@ public final class Vault {
                 }
             }
             if (isGroup) {
-                separateDoubles(node, known);
+                separateDoubles(node, known, next);
             }
         }
     }
@@ -199,12 +210,12 @@ public final class Vault {
         ByteBuffer encoded = StandardCharsets.UTF_8.encode(CharBuffer.wrap(password));
         byte[] bytes = new byte[encoded.remaining()];
         encoded.get(bytes);
+        byte[] hash = Bytes.sha256(bytes);
         try {
-            return Bytes.sha256(Bytes.sha256(bytes), keyFile == null ? new byte[0] : keyFile);
+            return Bytes.sha256(hash, keyFile == null ? new byte[0] : keyFile);
         } finally {
             Arrays.fill(password, '\0');
-            Arrays.fill(bytes, (byte) 0);
-            Arrays.fill(encoded.array(), (byte) 0);
+            Bytes.wipe(bytes, hash, encoded.array());
         }
     }
 
@@ -251,34 +262,56 @@ public final class Vault {
         return !file.isVersion4();
     }
 
+    /**
+     * Whether the file has nothing that would show a change made to it without the password. From
+     * the next writing on it has.
+     */
+    public boolean isUnproven() {
+        return file.isUnproven();
+    }
+
+    /** The same for every state of a database, wherever it lies; empty if it says none. */
+    public String id() {
+        Node root = file.root.child("Root");
+        Node top = root == null ? null : root.child("Group");
+        return top == null ? "" : top.text("UUID").trim();
+    }
+
     /** Whether a stolen copy of the file would be easier to guess at than it has to be. */
     public boolean isWeak() throws KdbxException {
         return file.isWeak();
     }
 
     /**
-     * From now on {@link #encoded} gives a file for this key, in the format KDBX 4 and with a
-     * strong key derivation. If it fails, this copy is of no use any more.
+     * From now on {@link #encoded} gives a file for this key, modernised as well. If it fails, this
+     * copy is of no use any more.
      */
     public void changeKey(byte[] key, Instant now) throws KdbxException {
+        modernise();
+        if (meta() != null) {
+            meta().set("MasterKeyChanged", timestamp(now));
+        }
+        this.key = Secret.seal(shield, key.clone());
+    }
+
+    /**
+     * Brings the file to the format KDBX 4 and a strong key derivation, for the same key. If it
+     * fails, this copy is of no use any more.
+     */
+    public void modernise() throws KdbxException {
         List<Entry> entries = entries();
         List<Group> groups = groups();
         List<String> attachments = file.attachments();
         List<Object> states = states();
         List<Instant> dates = file.dates();
         file.modernise();
-        List<Instant> datesBeforeNow = file.dates();
-        if (meta() != null) {
-            meta().set("MasterKeyChanged", timestamp(now));
-        }
         if (!entries.equals(entries())
                 || !groups.equals(groups())
                 || !attachments.equals(file.attachments())
                 || !states.equals(states())
-                || !isSame(dates, datesBeforeNow)) {
+                || !isSame(dates, file.dates())) {
             throw new KdbxException(Reason.VERIFICATION, "conversion");
         }
-        this.key = Secret.seal(shield, key.clone());
     }
 
     /** Strange dates, which the new format could not hold, have become today's. */
@@ -381,21 +414,23 @@ public final class Vault {
                     }
                 });
         List<Entry> result = new ArrayList<>();
+        int[] left = {MAX_LINKED};
         for (Found one : found) {
+            Bytes.checkCancelled();
             Draft draft = draft(one.node);
             List<Extra> extras = new ArrayList<>();
             for (Extra extra : draft.extras()) {
-                extras.add(new Extra(extra.name(), follow(extra.value(), byId), extra.hidden()));
+                extras.add(new Extra(extra.name(), follow(extra.value(), byId, left), extra.hidden()));
             }
             result.add(
                     new Entry(
                             one.node.text("UUID"),
-                            follow(draft.title(), byId),
-                            follow(draft.userName(), byId),
-                            follow(draft.password(), byId),
-                            follow(previousPassword(one.node), byId),
-                            follow(draft.url(), byId),
-                            follow(draft.notes(), byId),
+                            follow(draft.title(), byId, left),
+                            follow(draft.userName(), byId, left),
+                            follow(draft.password(), byId, left),
+                            follow(previousPassword(one.node), byId, left),
+                            follow(draft.url(), byId, left),
+                            follow(draft.notes(), byId, left),
                             one.path,
                             List.copyOf(extras),
                             changed(one.node)));
@@ -440,13 +475,13 @@ public final class Vault {
     }
 
     /** Only what holds a link is decrypted to a text for that. */
-    private Secret follow(Secret secret, Map<String, Node> byId) {
+    private Secret follow(Secret secret, Map<String, Node> byId, int[] left) {
         return secret.contains("{REF:")
-                ? Secret.seal(shield, follow(secret.text(), byId))
+                ? Secret.seal(shield, follow(secret.text(), byId, left))
                 : secret;
     }
 
-    private static String follow(String text, Map<String, Node> byId) {
+    private static String follow(String text, Map<String, Node> byId, int[] left) {
         Matcher matcher = REFERENCE.matcher(text);
         StringBuilder result = new StringBuilder();
         int at = 0;
@@ -454,7 +489,13 @@ public final class Vault {
             Node target = byId.get(matcher.group(2).toLowerCase(Locale.ROOT));
             String field = REFERENCED.get(matcher.group(1).toUpperCase(Locale.ROOT));
             result.append(text, at, matcher.start());
-            result.append(target == null ? matcher.group() : value(target, field));
+            String linked = target == null ? null : value(target, field);
+            if (linked == null || linked.length() > left[0]) {
+                result.append(matcher.group());
+            } else {
+                result.append(linked);
+                left[0] -= linked.length();
+            }
             at = matcher.end();
         }
         return result.append(text, at, text.length()).toString();
@@ -725,8 +766,8 @@ public final class Vault {
                 }
             }
             boolean isStandard = STANDARD.contains(field.name());
-            if (field.name().isEmpty()
-                    || (node == null && field.value().isEmpty() && !isStandard)) {
+            if (node == null
+                    && (field.name().isEmpty() || (field.value().isEmpty() && !isStandard))) {
                 continue;
             }
             boolean hidden = field.hidden();
@@ -741,6 +782,13 @@ public final class Vault {
             }
             setValue(node, field.value(), hidden);
             entry.children.add(at++, node);
+        }
+        // What a draft cannot hold, from a careless program: nobody has asked to delete it.
+        for (Node node : old) {
+            String name = node.text("Key");
+            if (name.isEmpty() || STANDARD.contains(name)) {
+                entry.children.add(at++, node);
+            }
         }
     }
 

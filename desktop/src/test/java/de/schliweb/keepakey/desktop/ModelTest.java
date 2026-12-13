@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -66,6 +67,22 @@ public class ModelTest {
         public void info(String title, String text, Runnable confirmed) {
             said.add(title);
             seen.add(confirmed);
+        }
+
+        Runnable yes;
+        Runnable no;
+
+        @Override
+        public void question(
+                String title,
+                String text,
+                String yes,
+                String no,
+                Runnable action,
+                Runnable otherwise) {
+            said.add(title);
+            this.yes = action;
+            this.no = otherwise;
         }
 
         @Override
@@ -123,7 +140,7 @@ public class ModelTest {
         unlock(PASSWORD);
         assertTrue(fx(() -> model.isOpen()));
         assertEquals(List.of(text("weak.title")), view.said);
-        run(view.seen.getLast());
+        run(view.no);
         view.said.clear();
     }
 
@@ -388,5 +405,204 @@ public class ModelTest {
         }
         assertEquals("x", entry(disk(PASSWORD).entries(), "Postfach").password().text());
         run(model::checkFile); // and works again afterwards
+    }
+
+    private Path addKeyFile() throws Exception {
+        System.setProperty("user.home", temporary.getRoot().toString());
+        Path keyFile = temporary.newFolder("Stick").toPath().resolve("a.keyx");
+        run(() -> model.addKeyFile(PASSWORD.toCharArray(), keyFile, view.said::add));
+        assertTrue(model.usesKeyFile());
+        view.said.clear();
+        return keyFile;
+    }
+
+    /** Whoever controls the share could get new entries encrypted with the password alone. */
+    @Test
+    public void aStateFromBeforeTheKeyFileIsOnlyShown() throws Exception {
+        byte[] old = Files.readAllBytes(file);
+        addKeyFile();
+        run(model::lock);
+        Files.write(file, old);
+        unlock(PASSWORD);
+        assertTrue(model.isOpen());
+        assertTrue(view.said.toString(), view.said.contains(text("factor.title")));
+        assertFalse(model.canEdit());
+        run(view.no);
+        assertFalse(model.canEdit());
+        run(model::newEntry);
+        assertNull(view.editing);
+        run(view.yes);
+        assertTrue(model.canEdit());
+        assertNull(model.keyFile());
+    }
+
+    @Test
+    public void theFileIsConvertedWithoutAnotherPassword() throws Exception {
+        assertTrue(disk(PASSWORD).isWeak());
+        run(model::lock);
+        fx(
+                () -> {
+                    Path app = temporary.getRoot().toPath().resolve("App2");
+                    model = new Model(new Settings(app), view);
+                    model.choose(file);
+                    return null;
+                });
+        unlock(PASSWORD);
+        run(view.yes);
+        assertEquals(text("weak.done"), view.said.getLast());
+        assertFalse(disk(PASSWORD).isWeak());
+        assertEquals(4, disk(PASSWORD).entries().size());
+    }
+
+    @Test
+    public void aFileWithAnotherPasswordIsToldFromATypingMistake() throws Exception {
+        run(model::lock);
+        unlock("vertippt");
+        assertEquals(text("error.password"), model.message());
+        Vault other = disk(PASSWORD);
+        other.changeKey(Vault.key(OTHER.toCharArray(), null), Instant.now());
+        Files.write(file, other.encoded());
+        unlock(PASSWORD);
+        assertEquals(text("error.changed"), model.message());
+        assertTrue("it may be the key file that is new", model.offersKeyFile());
+        unlock("vertippt");
+        assertEquals(text("error.password"), model.message());
+        unlock(OTHER);
+        assertTrue(model.isOpen());
+    }
+
+    /** On another computer, or under another drive letter. */
+    @Test
+    public void anOlderStateIsRecognisedInAnotherPlace() throws Exception {
+        byte[] old = Files.readAllBytes(file);
+        change("Postfach", "zwei");
+        save();
+        run(model::lock);
+        Path moved = temporary.newFolder("Laufwerk").toPath().resolve("a.kdbx");
+        Files.write(moved, old);
+        view.said.clear();
+        run(() -> model.choose(moved));
+        unlock(PASSWORD);
+        assertTrue(view.said.toString(), view.said.contains(text("older.title")));
+    }
+
+    @Test
+    public void aNewPasswordIsReportedAlsoAfterLocking() throws Exception {
+        fx(
+                () -> {
+                    model.changePassword(
+                            PASSWORD.toCharArray(), OTHER.toCharArray(), view.said::add);
+                    model.lock();
+                    return null;
+                });
+        for (int i = 0; i < 400 && fx(() -> model.message()) == null; i++) {
+            Thread.sleep(25);
+        }
+        String message = fx(() -> model.message());
+        boolean isNew = text("late.newKey").equals(message);
+        assertTrue(message, isNew || text("late.sameKey").equals(message));
+        assertEquals(4, disk(isNew ? OTHER : PASSWORD).entries().size());
+    }
+
+    /** The server has done it, but the client gets an error and still sees the old name. */
+    @Test
+    public void aLostAnswerDoesNotCostTheKeyFile() throws Exception {
+        assumeTrue(Files.getFileStore(file).supportsFileAttributeView("posix"));
+        System.setProperty("user.home", temporary.getRoot().toString());
+        Path folder = file.getParent();
+        Path keyFile = temporary.newFolder("Stick").toPath().resolve("a.keyx");
+        Thread server =
+                new Thread(
+                        () -> {
+                            try {
+                                byte[] fresh = {};
+                                while (fresh.length == 0) {
+                                    try (var all =
+                                            Files.newDirectoryStream(folder, ".keepakey*.tmp")) {
+                                        for (Path one : all) {
+                                            fresh = Files.readAllBytes(one);
+                                        }
+                                    }
+                                }
+                                Files.setPosixFilePermissions(
+                                        folder, PosixFilePermissions.fromString("r-x------"));
+                                Thread.sleep(120);
+                                Files.write(file, fresh);
+                            } catch (Exception e) {
+                                throw new AssertionError(e);
+                            }
+                        });
+        server.start();
+        try {
+            run(() -> model.addKeyFile(PASSWORD.toCharArray(), keyFile, view.said::add));
+        } finally {
+            server.join();
+            Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"));
+        }
+        assertTrue("the database needs it", Files.exists(keyFile));
+        run(model::lock);
+        unlock(PASSWORD);
+        assertTrue(view.said.toString(), model.isOpen() && model.usesKeyFile());
+    }
+
+    @Test
+    public void quittingWaitsForWhatIsStillBeingWritten() throws Exception {
+        String id = entry(model.entries(), "Postfach").id();
+        CountDownLatch isHeld = new CountDownLatch(1);
+        Thread holder =
+                new Thread(
+                        () -> {
+                            synchronized (VaultFile.class) {
+                                isHeld.countDown();
+                                try {
+                                    Thread.sleep(1500);
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                        });
+        holder.start();
+        isHeld.await();
+        fx(
+                () -> {
+                    model.trash(id, null);
+                    return null;
+                });
+        while (fx(() -> model.isEncrypting())) {
+            Thread.sleep(5);
+        }
+        fx(
+                () -> {
+                    model.lock();
+                    assertTrue(model.isSaving());
+                    model.close();
+                    return null;
+                });
+        assertNull(entry(disk(PASSWORD).entries(), "Postfach"));
+        assertFalse(model.isSaving());
+    }
+
+    @Test
+    public void anOlderStateIsNotConvertedBeforeItIsConfirmed() throws Exception {
+        byte[] old = Files.readAllBytes(file);
+        change("Postfach", "zwei");
+        save();
+        run(model::lock);
+        Files.write(file, old);
+        Files.writeString(
+                temporary.getRoot().toPath().resolve("App/settings.properties"),
+                "file=" + file + "\n");
+        fx(
+                () -> {
+                    model =
+                            new Model(
+                                    new Settings(temporary.getRoot().toPath().resolve("App")), view);
+                    return null;
+                });
+        view.said.clear();
+        unlock(PASSWORD);
+        assertEquals(List.of(text("older.title")), view.said);
+        run(view.seen.getLast());
+        assertEquals(List.of(text("older.title"), text("weak.title")), view.said);
     }
 }

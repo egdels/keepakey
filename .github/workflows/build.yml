@@ -5,6 +5,8 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  schedule: # also without any change: newer versions of Java and the systems may break something
+    - cron: '17 4 1 * *'
 permissions:
   contents: read
 jobs:
@@ -24,6 +26,7 @@ jobs:
           distribution: temurin
           java-version: 25
           check-latest: true
+          verify-signature: true
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fakeroot xvfb libgtk-3-0
       - if: runner.os == 'Linux'
@@ -52,4 +55,5 @@ jobs:
           distribution: temurin
           java-version: 25
           check-latest: true
+          verify-signature: true
       - run: ./gradlew :core:build :app:lintRelease :app:assembleDebug :app:assembleDebugAndroidTest

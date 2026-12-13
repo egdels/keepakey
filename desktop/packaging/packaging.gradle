@@ -20,7 +20,7 @@ def doubles = ['api-ms-win-*.dll', 'ucrtbase.dll', 'msvcp140.dll', 'vcruntime140
 
 // The Java this is built with becomes part of the app, with whatever holes it has. To be raised
 // with every version of the app.
-def oldestJava = Runtime.Version.parse('25.0.5')
+def oldestJava = Runtime.Version.parse('25.0.5.1')
 
 // JavaFX brings its system libraries inside the .jar and would unpack them into a folder in the
 // user's home at the first start. As .jmod files they become a fixed part of the runtime instead.
@@ -28,6 +28,7 @@ def jmods = tasks.register('jmods') {
     def execute = objects.newInstance(Executor)
     def files = objects.newInstance(FileTool)
     inputs.files(javafxJars)
+    inputs.dir('packaging/legal')
     def out = work.map { it.dir('jmods') }
     outputs.dir(out)
     doLast {
@@ -52,6 +53,10 @@ def jmods = tasks.register('jmods') {
             def command = ["${jdk.get()}/bin/jmod$exe", 'create', '--class-path', "$parts/classes"]
             if (new File(parts, 'libs').isDirectory()) {
                 command += ['--libs', "$parts/libs"]
+            }
+            def legal = file("packaging/legal/javafx.$name")
+            if (legal.isDirectory()) { // the .jar files come without
+                command += ['--legal-notices', legal.toString()]
             }
             execute.run(command + ["${out.get()}/javafx.${name}.jmod"])
         }
@@ -80,6 +85,8 @@ def runtime = tasks.register('runtime') {
     def files = objects.newInstance(FileTool)
     def jar = tasks.named('jar').flatMap { it.archiveFile }
     inputs.files(jmods, jar, coreJar)
+    def own = [rootProject.file('LICENSE'), rootProject.file('THIRD-PARTY-NOTICES.md')]
+    inputs.files(own)
     def out = work.map { it.dir('runtime') }
     outputs.dir(out)
     def java = javaToolchains.launcherFor(project.java.toolchain)
@@ -102,6 +109,10 @@ def runtime = tasks.register('runtime') {
             '--strip-java-debug-attributes', '--no-header-files', '--no-man-pages',
             '--output', out.get().toString(),
         ])
+        files.system.copy {
+            it.from(own)
+            it.into(out.get().dir('legal/de.schliweb.keepakey'))
+        }
     }
 }
 
@@ -133,6 +144,7 @@ def register = { String name, String type, String folder ->
         } else if (type == 'deb') {
             // With the window's class, so that the dock shows the icon.
             options += ['--resource-dir', file('packaging/linux').toString()]
+            options += ['--license-file', rootProject.file('LICENSE').toString()]
             options += ['--linux-package-name', 'keepakey', '--linux-shortcut',
                         '--linux-app-category', 'utils',
                         '--linux-menu-group', 'Utility']
@@ -147,3 +159,53 @@ def register = { String name, String type, String folder ->
 }
 register('appImage', 'app-image', 'app')
 register('installer', isMac ? 'dmg' : isWindows ? 'msi' : 'deb', 'installer')
+
+// What is inside, for programs that look for known holes (CycloneDX). Put beside the package.
+def parts = tasks.register('parts') {
+    def java = javaToolchains.launcherFor(project.java.toolchain)
+            .map { it.metadata.javaRuntimeVersion }
+    def names = javafxJars.elements.map { all -> all.collect { it.asFile.name }.sort() }
+    inputs.property('java', java)
+    inputs.property('names', names)
+    inputs.property('version', project.version.toString())
+    def arch = System.getProperty('os.arch')
+    def system = isMac ? 'macos' : isWindows ? 'windows' : 'linux'
+    def version = project.version.toString()
+    def out = work.map { it.file("KeepAKey-$version-$system-${arch}.cdx.json") }
+    outputs.file(out)
+    doLast {
+        def classpath = 'GPL-2.0-with-classpath-exception'
+        def components = [[type: 'library', name: 'OpenJDK', version: java.get(),
+                           purl: "pkg:generic/openjdk@${java.get().replace('+', '%2B')}".toString(),
+                           licenses: [[license: [id: classpath]]]]]
+        names.get().each { name ->
+            def found = (name =~ /^(javafx-[a-z]+)-([0-9.]+)-(.+)\.jar$/)[0]
+            components << [type: 'library', group: 'org.openjfx', name: found[1], version: found[2],
+                           purl: "pkg:maven/org.openjfx/${found[1]}@${found[2]}?classifier=${found[3]}".toString(),
+                           licenses: [[license: [id: classpath]]]]
+        }
+        if (isWindows) {
+            ['msvcp140_1.dll', 'msvcp140_2.dll'].each {
+                components << [type: 'library', name: it, supplier: [name: 'Microsoft'],
+                               licenses: [[license: [name: 'Microsoft Visual C++ Redistributable']]]]
+            }
+        }
+        out.get().asFile.text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson([
+            bomFormat: 'CycloneDX', specVersion: '1.6', version: 1,
+            metadata: [component: [type: 'application', name: 'KeepAKey', version: version,
+                                   licenses: [[license: [id: 'GPL-3.0-only']]]]],
+            components: components]))
+    }
+}
+tasks.named('installer') {
+    def list = parts
+    def target = layout.buildDirectory.dir('installer')
+    def copy = objects.newInstance(FileTool)
+    inputs.files(list)
+    doLast {
+        copy.system.copy {
+            it.from(list)
+            it.into(target)
+        }
+    }
+}

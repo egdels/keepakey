@@ -123,10 +123,14 @@ public class AppTrial {
         assertTrue(model().isOpen());
         assertTrue(isShown(text("weak.title")));
         picture("weak");
-        press(text("ok"));
+        assertEquals("the harmless answer", text("weak.no"), focused());
+        press(text("weak.no"));
         assertEquals("searching can begin", text("search"), focused());
         assertEquals(4, (int) fx(() -> model().entries().size()));
         picture("open");
+        menu("menu.about");
+        picture("about");
+        press(text("ok"));
 
         search("postf");
         assertEquals("Postfach", selected().title());
@@ -306,6 +310,8 @@ public class AppTrial {
         press(text("ok"));
         open(file, NEW_PASSWORD);
 
+        byte[] withoutKeyFile = Files.readAllBytes(file);
+
         // Key file: not beside the database, not over another file.
         picked = file.resolveSibling("x.keyx").toFile();
         menu("menu.keyfile");
@@ -334,6 +340,19 @@ public class AppTrial {
         assertTrue(isShown(text("keyfile.missing", "Beispiel.keyx")));
         picture("missing");
         Files.move(stick.resolve("weg"), keyFile);
+        byte[] withKeyFile = Files.readAllBytes(file);
+        Files.write(file, withoutKeyFile);
+        unlock(NEW_PASSWORD);
+        assertTrue(isShown(text("factor.title")));
+        picture("factor");
+        press(text("factor.no"));
+        assertTrue(isShown(text("older.title")));
+        picture("older");
+        press(text("ok"));
+        assertTrue(isShown(text("factor.notice")));
+        picture("doubtful");
+        lock();
+        Files.write(file, withKeyFile);
         unlock(NEW_PASSWORD);
         menu("menu.keyfile");
         password(text("key.current"), NEW_PASSWORD);

@@ -51,6 +51,32 @@ android {
     }
 }
 
+// The license goes along, as it asks for.
+abstract class CopyLicense extends DefaultTask {
+    @InputFiles
+    abstract ConfigurableFileCollection getTexts()
+
+    @OutputDirectory
+    abstract DirectoryProperty getTarget()
+
+    @Inject
+    abstract FileSystemOperations getFiles()
+
+    @TaskAction
+    void run() {
+        files.sync {
+            it.from(texts)
+            it.into(target)
+        }
+    }
+}
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def copy = tasks.register("copy${variant.name.capitalize()}License", CopyLicense) {
+        texts.from(rootProject.file('LICENSE'))
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(copy) { it.target }
+}
+
 // The app has no dependencies, on purpose: nothing that sees the passwords comes from outside this
 // project and Android itself. JUnit only runs the tests and is not in the app.
 dependencies { androidTestImplementation 'junit:junit:4.13.2' }

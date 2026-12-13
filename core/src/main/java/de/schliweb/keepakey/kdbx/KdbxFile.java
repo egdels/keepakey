@@ -52,6 +52,9 @@ final class KdbxFile {
 
     private static final int BLOCK = 1 << 20;
 
+    /** A small file could otherwise grow until the memory is full. */
+    private static final int MAX_UNPACKED = 512 << 20;
+
     // Numbers of the fields in the header.
     private static final int CIPHER = 2;
     private static final int COMPRESSION = 3;
@@ -202,6 +205,8 @@ final class KdbxFile {
             throw new KdbxException(Reason.UNSUPPORTED, "cipher not available", e);
         } catch (OutOfMemoryError | ArithmeticException e) {
             throw new KdbxException(Reason.TOO_MUCH_MEMORY, "key derivation", e);
+        } catch (StackOverflowError e) {
+            throw new KdbxException(Reason.DAMAGED, "too deep", e);
         }
     }
 
@@ -246,7 +251,8 @@ final class KdbxFile {
         }
         byte[] transformed = deriveKey(key, new Variants(header.need(KDF)));
         byte[] macKey = Bytes.sha512(header.need(SEED), transformed, new byte[] {1});
-        if (!MessageDigest.isEqual(mac, Bytes.hmacSha256(blockKey(macKey, -1L), headerBytes))) {
+        if (!MessageDigest.isEqual(mac, mac(macKey, -1L, headerBytes))) {
+            Bytes.wipe(transformed, macKey);
             throw new KdbxException(Reason.WRONG_PASSWORD, "header mac");
         }
         Bytes.Output encrypted = new Bytes.Output();
@@ -277,7 +283,7 @@ final class KdbxFile {
             inner.list.replaceAll(
                     field -> field.id == INNER_ATTACHMENT ? sealed(field.value) : field);
         } finally {
-            wipe(plain, content, transformed, macKey);
+            Bytes.wipe(plain, content, transformed, macKey);
         }
     }
 
@@ -294,14 +300,17 @@ final class KdbxFile {
         byte[] beginning = Arrays.copyOf(encrypted, (start.length + 15) / 16 * 16);
         byte[] first = crypt(Cipher.DECRYPT_MODE, beginning, transformed, false);
         if (!MessageDigest.isEqual(Arrays.copyOf(first, start.length), start)) {
+            Bytes.wipe(transformed);
             throw new KdbxException(Reason.WRONG_PASSWORD_OR_DAMAGED, "start bytes");
         }
         byte[] plain = decrypt(encrypted, transformed);
         ByteBuffer blocks = little(plain);
         blocks.position(start.length);
         Bytes.Output joined = new Bytes.Output();
-        while (true) {
-            blocks.getInt(); // number of the block
+        for (int number = 0; ; number++) {
+            if (blocks.getInt() != number) {
+                throw new KdbxException(Reason.DAMAGED, "block number");
+            }
             byte[] hash = take(blocks, 32);
             byte[] block = take(blocks, blocks.getInt());
             if (block.length == 0) {
@@ -321,7 +330,7 @@ final class KdbxFile {
                             streamCipher(header.need(STREAM_CIPHER), header.need(STREAM_KEY)),
                             shield);
         } finally {
-            wipe(plain, content, transformed);
+            Bytes.wipe(plain, content, transformed);
         }
         // The only thing that shows a changed header in this format, e.g. another key for the
         // passwords, which would then be wrong ones.
@@ -333,10 +342,10 @@ final class KdbxFile {
         }
     }
 
-    private static void wipe(byte[]... all) {
-        for (byte[] one : all) {
-            Arrays.fill(one, (byte) 0);
-        }
+    /** Only KDBX 3.1, and only if the program that wrote it left the hash of the header out. */
+    boolean isUnproven() {
+        Node meta = root.child("Meta");
+        return major == 3 && (meta == null || meta.text("HeaderHash").isBlank());
     }
 
     private Field sealed(byte[] attachment) {
@@ -354,10 +363,15 @@ final class KdbxFile {
 
     // ------------------------------------------------------------ modernising
 
+    /** RFC 9106 recommends for devices with little memory, as a phone opens the file as well: */
+    private static final long ENOUGH_MEMORY = 64L << 20;
+
+    private static final long ENOUGH_PASSES = 3;
+
     /**
-     * Brings the file to KDBX 4 if it is older, and its key derivation to what RFC 9106 recommends
-     * for devices with little memory (a phone opens the file as well): Argon2id with 64 MiB and 3
-     * passes. One that already takes at least as much stays. Nothing else changes.
+     * Brings the file to KDBX 4 if it is older, and its key derivation to Argon2id with at least 64
+     * MiB and the work of 3 passes over them. Neither memory nor passes ever become less. Nothing
+     * else changes.
      */
     void modernise() throws KdbxException {
         named(
@@ -365,34 +379,40 @@ final class KdbxFile {
                     if (major == 3) {
                         convertFromVersion3();
                     }
-                    if (!isStrong(new Variants(header.need(KDF)))) {
-                        Variants kdf = new Variants();
-                        kdf.add(0x42, "$UUID", Bytes.fromHex(KDF_ARGON2ID));
-                        kdf.add(0x42, "S", Bytes.random(32));
-                        kdf.add(0x04, "P", Bytes.le32(4));
-                        kdf.add(0x05, "M", Bytes.le64(64L << 20));
-                        kdf.add(0x05, "I", Bytes.le64(3));
-                        kdf.add(0x04, "V", Bytes.le32(0x13));
-                        header.replace(KDF, kdf.bytes());
-                    }
+                    header.replace(KDF, modern(new Variants(header.need(KDF))).bytes());
                     return null;
                 });
     }
 
+    static Variants modern(Variants old) {
+        boolean isStrong = isStrong(old);
+        if (isStrong && id(old.need("$UUID")).equals(KDF_ARGON2ID)) {
+            return old;
+        }
+        long memory = isArgon2(old) ? little(old.need("M")).getLong() : 0;
+        long passes = isArgon2(old) ? little(old.need("I")).getLong() : 0;
+        if (!isStrong) {
+            // As much work as before, or more: with more memory that takes fewer passes.
+            long work = memory * passes;
+            memory = Math.max(memory, ENOUGH_MEMORY);
+            passes = Math.max((work + memory - 1) / memory, ENOUGH_PASSES);
+        }
+        Variants kdf = new Variants();
+        kdf.add(0x42, "$UUID", Bytes.fromHex(KDF_ARGON2ID));
+        kdf.add(0x42, "S", Bytes.random(32));
+        kdf.add(0x04, "P", Bytes.le32(4));
+        kdf.add(0x05, "M", Bytes.le64(memory));
+        kdf.add(0x05, "I", Bytes.le64(passes));
+        kdf.add(0x04, "V", Bytes.le32(0x13));
+        return kdf;
+    }
+
     /**
-     * Whether a stolen copy is easy to guess at: AES alone is fast on graphics cards, however many
-     * rounds it has, and so is Argon2 with hardly any memory.
+     * Whether a stolen copy is easier to guess at than one this app has written: AES alone is fast
+     * on graphics cards, however many rounds it has, and so is Argon2 with little memory.
      */
     boolean isWeak() throws KdbxException {
-        return named(
-                () -> {
-                    if (major == 3) {
-                        return true;
-                    }
-                    Variants kdf = new Variants(header.need(KDF));
-                    return KDF_AES.contains(Bytes.hex(kdf.need("$UUID")))
-                            || little(kdf.need("M")).getLong() < 16L << 20;
-                });
+        return named(() -> major == 3 || !isStrong(new Variants(header.need(KDF))));
     }
 
     /** Whether there is a place for the group an entry was in before: since KDBX 4.1. */
@@ -414,11 +434,19 @@ final class KdbxFile {
         node.children.forEach(child -> collectDates(child, dates));
     }
 
-    private static boolean isStrong(Variants kdf) {
-        String id = Bytes.hex(kdf.need("$UUID"));
-        return (id.equals(KDF_ARGON2D) || id.equals(KDF_ARGON2ID))
-                && little(kdf.need("M")).getLong() >= 64L << 20
-                && little(kdf.need("I")).getLong() >= 3;
+    private static boolean isArgon2(Variants kdf) {
+        String id = id(kdf.need("$UUID"));
+        return id.equals(KDF_ARGON2D) || id.equals(KDF_ARGON2ID);
+    }
+
+    /** Much memory in few passes is as good as less in more. The file has been opened with it. */
+    static boolean isStrong(Variants kdf) {
+        if (!isArgon2(kdf)) {
+            return false;
+        }
+        long memory = little(kdf.need("M")).getLong();
+        long passes = little(kdf.need("I")).getLong();
+        return memory >= ENOUGH_MEMORY && memory / 1024 * passes >= (ENOUGH_MEMORY >> 10) * ENOUGH_PASSES;
     }
 
     private static final Set<String> DATES =
@@ -441,7 +469,7 @@ final class KdbxFile {
      * What differs in KDBX 4: some settings move from the header to one inside, which also takes
      * the attachments out of the XML, and dates are numbers.
      */
-    private void convertFromVersion3() throws IOException {
+    private void convertFromVersion3() throws IOException, KdbxException {
         Fields inside = new Fields();
         inside.list.add(new Field(INNER_CIPHER, Bytes.le32(3)));
         inside.list.add(new Field(INNER_KEY, Bytes.random(64)));
@@ -471,13 +499,13 @@ final class KdbxFile {
         return kdf.bytes();
     }
 
-    private int addAttachment(Fields inside, Node node) throws IOException {
+    private int addAttachment(Fields inside, Node node) throws IOException, KdbxException {
         byte[] flag = {(byte) (node.isProtected() ? 1 : 0)};
         inside.list.add(sealed(Bytes.join(flag, attachment(node))));
         return inside.list.size() - 3;
     }
 
-    private static byte[] attachment(Node node) throws IOException {
+    private static byte[] attachment(Node node) throws IOException, KdbxException {
         if (node.secret != null && node.isProtected()) {
             return node.secret.bytes();
         }
@@ -487,7 +515,7 @@ final class KdbxFile {
     }
 
     private void convert(Node node, Fields inside, Map<String, Integer> places, String now)
-            throws IOException {
+            throws IOException, KdbxException {
         if (node.name.equals("Binary") && node.child("Value") != null) {
             Node value = node.child("Value");
             String ref = value.attributes.get("Ref");
@@ -533,7 +561,7 @@ final class KdbxFile {
     }
 
     private static void collect(Node node, Map<String, byte[]> pool, List<String> found)
-            throws IOException {
+            throws IOException, KdbxException {
         Node value = node.name.equals("Binary") ? node.child("Value") : null;
         if (value != null) {
             String ref = value.attributes.get("Ref");
@@ -554,7 +582,7 @@ final class KdbxFile {
 
     private KdbxFile withFreshKeys() {
         KdbxFile fresh = copy();
-        boolean chacha = Bytes.hex(header.need(CIPHER)).equals(CHACHA20);
+        boolean chacha = id(header.need(CIPHER)).equals(CHACHA20);
         fresh.header.replace(SEED, Bytes.random(32));
         fresh.header.replace(IV, Bytes.random(chacha ? 12 : 16));
         return fresh;
@@ -575,13 +603,13 @@ final class KdbxFile {
         byte[] plain = Bytes.join(fresh.inner.write(true), root.xml(stream));
         byte[] packed = pack(plain);
         byte[] encrypted = fresh.crypt(Cipher.ENCRYPT_MODE, packed, transformed, true);
-        wipe(plain, packed, fresh.inner.need(INNER_KEY));
+        Bytes.wipe(plain, packed, fresh.inner.need(INNER_KEY));
 
         byte[] macKey = Bytes.sha512(fresh.header.need(SEED), transformed, new byte[] {1});
         Bytes.Output out = new Bytes.Output();
         out.add(headerBytes);
         out.add(Bytes.sha256(headerBytes));
-        out.add(Bytes.hmacSha256(blockKey(macKey, -1L), headerBytes));
+        out.add(mac(macKey, -1L, headerBytes));
         long number = 0;
         for (int at = 0; ; at += BLOCK) {
             byte[] block = piece(encrypted, at);
@@ -589,7 +617,7 @@ final class KdbxFile {
             out.add(Bytes.le32(block.length));
             out.add(block);
             if (block.length == 0) {
-                wipe(transformed, macKey);
+                Bytes.wipe(transformed, macKey);
                 return out.toByteArray();
             }
         }
@@ -602,9 +630,9 @@ final class KdbxFile {
         fresh.header.replace(START_BYTES, Bytes.random(32));
         fresh.header.replace(STREAM_KEY, Bytes.random(32));
         byte[] headerBytes = Bytes.join(SIGNATURE, version, fresh.header.write(false));
-        // Other programs compare this with the header.
+        // Compared with the header when reading; also if it was missing until now.
         Node meta = fresh.root.child("Meta");
-        if (meta != null && meta.child("HeaderHash") != null) {
+        if (meta != null) {
             meta.set("HeaderHash", Base64.getEncoder().encodeToString(Bytes.sha256(headerBytes)));
         }
         byte[] transformed =
@@ -632,7 +660,7 @@ final class KdbxFile {
         }
         byte[] encrypted =
                 fresh.crypt(Cipher.ENCRYPT_MODE, plain.toByteArray(), transformed, true);
-        wipe(content, transformed);
+        Bytes.wipe(content, transformed);
         return Bytes.join(headerBytes, encrypted);
     }
 
@@ -680,37 +708,64 @@ final class KdbxFile {
     }
 
     private static byte[] blockMac(byte[] macKey, long number, byte[] block) {
-        return Bytes.hmacSha256(
-                blockKey(macKey, number), Bytes.le64(number), Bytes.le32(block.length), block);
+        return mac(macKey, number, Bytes.le64(number), Bytes.le32(block.length), block);
+    }
+
+    private static byte[] mac(byte[] macKey, long number, byte[]... parts) {
+        byte[] key = blockKey(macKey, number);
+        try {
+            return Bytes.hmacSha256(key, parts);
+        } finally {
+            Bytes.wipe(key);
+        }
+    }
+
+    /** The id of a method. It stands before anything is proven, so it may be anything. */
+    private static String id(byte[] bytes) {
+        if (bytes.length != 16) {
+            throw new IllegalArgumentException("id");
+        }
+        return Bytes.hex(bytes);
     }
 
     private byte[] crypt(int mode, byte[] data, byte[] transformed, boolean padding)
             throws KdbxException, GeneralSecurityException {
         byte[] key = Bytes.sha256(header.need(SEED), transformed);
         byte[] iv = header.need(IV);
-        String id = Bytes.hex(header.need(CIPHER));
-        switch (id) {
-            case AES:
-                Cipher cipher =
-                        Cipher.getInstance(padding ? "AES/CBC/PKCS5Padding" : "AES/CBC/NoPadding");
-                cipher.init(mode, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
-                return cipher.doFinal(data);
-            case CHACHA20:
-                return StreamCipher.chacha20(key, iv, 0).apply(data);
-            default:
-                throw new KdbxException(Reason.UNSUPPORTED, "cipher " + id);
+        String id = id(header.need(CIPHER));
+        try {
+            switch (id) {
+                case AES:
+                    Cipher cipher =
+                            Cipher.getInstance(
+                                    padding ? "AES/CBC/PKCS5Padding" : "AES/CBC/NoPadding");
+                    cipher.init(mode, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
+                    return cipher.doFinal(data);
+                case CHACHA20:
+                    return StreamCipher.chacha20(key, iv, 0).apply(data);
+                default:
+                    throw new KdbxException(Reason.UNSUPPORTED, "cipher " + id);
+            }
+        } finally {
+            Bytes.wipe(key);
         }
     }
 
     private static StreamCipher streamCipher(byte[] id, byte[] key) throws KdbxException {
         int number = little(id).getInt();
         if (number == 2) {
-            return StreamCipher.salsa20(Bytes.sha256(key), SALSA_NONCE);
+            byte[] hash = Bytes.sha256(key);
+            StreamCipher cipher = StreamCipher.salsa20(hash, SALSA_NONCE);
+            Bytes.wipe(hash);
+            return cipher;
         }
         if (number == 3) {
             byte[] hash = Bytes.sha512(key);
-            return StreamCipher.chacha20(
-                    Arrays.copyOf(hash, 32), Arrays.copyOfRange(hash, 32, 44), 0);
+            byte[] half = Arrays.copyOf(hash, 32);
+            StreamCipher cipher =
+                    StreamCipher.chacha20(half, Arrays.copyOfRange(hash, 32, 44), 0);
+            Bytes.wipe(hash, half);
+            return cipher;
         }
         throw new KdbxException(Reason.UNSUPPORTED, "inner cipher " + number);
     }
@@ -726,16 +781,20 @@ final class KdbxFile {
         return out.toByteArray();
     }
 
-    private byte[] unpack(byte[] data) throws IOException {
+    private byte[] unpack(byte[] data) throws IOException, KdbxException {
         return little(header.need(COMPRESSION)).getInt() == 0 ? data : gunzip(data);
     }
 
-    private static byte[] gunzip(byte[] data) throws IOException {
+    private static byte[] gunzip(byte[] data) throws IOException, KdbxException {
         try (InputStream in = new GZIPInputStream(new ByteArrayInputStream(data))) {
             Bytes.Output out = new Bytes.Output();
             byte[] buffer = new byte[16384];
             for (int n = in.read(buffer); n >= 0; n = in.read(buffer)) {
+                Bytes.checkCancelled();
                 out.write(buffer, 0, n);
+                if (out.size() > MAX_UNPACKED) {
+                    throw new KdbxException(Reason.TOO_MUCH_MEMORY, "unpacked size");
+                }
             }
             return out.toByteArray();
         }
@@ -743,7 +802,7 @@ final class KdbxFile {
 
     private static byte[] deriveKey(byte[] key, Variants kdf)
             throws KdbxException, GeneralSecurityException {
-        String id = Bytes.hex(kdf.need("$UUID"));
+        String id = id(kdf.need("$UUID"));
         if (KDF_AES.contains(id)) {
             return aesKdf(key, kdf.need("S"), little(kdf.need("R")).getLong());
         }
@@ -811,11 +870,13 @@ final class KdbxFile {
             }
             System.arraycopy(output, last - 16, result, half, 16);
         }
-        return Bytes.sha256(result);
+        byte[] hash = Bytes.sha256(result);
+        Bytes.wipe(result, output);
+        return hash;
     }
 
     /** The settings of the key derivation: names with values of different types. */
-    private static final class Variants {
+    static final class Variants {
         private record Value(int type, String name, byte[] bytes) {}
 
         private final List<Value> list = new ArrayList<>();

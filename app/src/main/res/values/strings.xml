@@ -20,7 +20,7 @@
     <string name="show">Show</string>
     <string name="hide">Hide</string>
     <string name="copy">Copy</string>
-    <string name="copied">Copied. The clipboard is emptied within a minute, whatever it holds then.</string>
+    <string name="copied">Copied. The clipboard is usually emptied within a minute, whatever is in it then.</string>
     <string name="error_password">The password does not fit, or the right key file is missing.</string>
     <string name="error_not_kdbx">This is not a .kdbx file.</string>
     <string name="error_unsupported">This file uses an encryption the app does not know or that takes too long. The program that made it can change that in the database settings.</string>
@@ -40,11 +40,25 @@
     <string name="hidden">Hidden</string>
     <string name="previous_password">Previous password</string>
     <string name="last_change">Last change: %1$s</string>
-    <string name="old_copy">The file cannot be read right now. These are the entries as last opened here. Last change: %1$s</string>
+    <string name="old_copy">The file cannot be read right now. These are the entries as last opened here.</string>
     <string name="error_password_or_damaged">The password does not fit, the right key file is missing, or the file is incomplete.</string>
     <string name="quick_error">That did not work just now. Please enter the password.</string>
     <string name="key_file">Choose key file</string>
     <string name="other_key_file">Choose another key file</string>
     <string name="key_file_set">The app has remembered the key file. Now enter the password. Once that works, delete the file from the phone.</string>
     <string name="error_key_file">This key file cannot be used.</string>
+    <string name="older">The file is an older state than one that was already open here. Perhaps a synchronisation has brought it back.</string>
+    <string name="key_file_lost">The file opens without the key file it needed so far. Did you not remove it yourself? Then this is an older or a foreign version.</string>
+    <string name="changed">The file was modified, or it has another password or key file by now. These are the entries as last opened here. To open the file itself, lock the app and enter the new password, or choose the new key file here.</string>
+    <string name="shown_last">So you see the entries as last opened here. Last change: %1$s</string>
+    <string name="accept">Use the file anyway</string>
+    <string name="accept_no_key_file">I removed the key file myself</string>
+    <string name="weak">This file is protected by an older method. KeepAKey for Windows and Linux can convert it.</string>
+    <string name="forget">Remove everything from this device</string>
+    <string name="forget_title">Remove everything?</string>
+    <string name="forget_text">The app forgets which file it opens, the key file, the fingerprint unlocking and its copy of the entries. The file itself stays. If you need the key file, make sure you have it elsewhere.</string>
+    <string name="no_screen_lock">This device has no screen lock. Whoever holds it can get at more than they should. Set one up in the system settings.</string>
+    <string name="version">Version %1$s\ngithub.com/egdels/keepakey/releases</string>
+    <string name="key_file_set_software">The app has remembered the key file. This device has no security hardware, so it is less well protected here. Now enter the password. Once that works, delete the file from the phone.</string>
+    <string name="quick_software">This device has no security hardware. Unlocking with fingerprint or face is less secure here.</string>
 </resources>

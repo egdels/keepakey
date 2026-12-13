@@ -90,13 +90,15 @@ public class App extends Application implements Model.View {
     private final StackPane center = new StackPane();
     private Editor editor;
 
-    private final TextField search = new Inputs.Line();
-    private final ListView<Entry> list = new ListView<>();
-    private final StackPane detail = new StackPane();
-    private final Label notice = Sheet.label("", "notice");
-    private final Label copied = Sheet.label("", "copied");
+    // What shows entries is made anew after every locking: it would keep their titles.
+    private TextField search;
+    private ListView<Entry> list;
+    private StackPane detail;
+    private Label notice;
+    private Label copied;
     private final PauseTransition copiedTimer = new PauseTransition(Duration.seconds(5));
     private Region openView;
+    private boolean wasOpen;
 
     /** Null unless the locked view is shown. */
     private PasswordField password;
@@ -125,6 +127,9 @@ public class App extends Application implements Model.View {
     private long lastInputNanos = System.nanoTime();
     private long lastTick = System.currentTimeMillis();
     private int ticks;
+
+    /** The system does not say when it sleeps, or may write the key to disk. */
+    private boolean isLimited;
 
     /** It should have been locked while something was being written. */
     private boolean mustLock;
@@ -195,7 +200,8 @@ public class App extends Application implements Model.View {
         Timeline clock = new Timeline(new KeyFrame(Duration.seconds(5), e -> tick()));
         clock.setCycleCount(Animation.INDEFINITE);
         clock.play();
-        Sleep.watch(this::beforeSleep);
+        boolean isWarned = Sleep.watch(this::beforeSleep);
+        isLimited = !isWarned || !Protection.canLock();
         refresh();
         stage.show();
         focusFirst();
@@ -219,7 +225,7 @@ public class App extends Application implements Model.View {
     }
 
     private boolean mayQuit() {
-        if (model.isWriting() || sheets().contains(quitQuestion)) {
+        if (model.isSaving() || sheets().contains(quitQuestion)) {
             return false;
         }
         boolean isChanged = editor != null && editor.editing().isChanged();
@@ -250,6 +256,10 @@ public class App extends Application implements Model.View {
     private boolean lockIfDue() {
         long now = System.currentTimeMillis();
         long idle = Math.max(now - lastInput, (System.nanoTime() - lastInputNanos) / 1_000_000);
+        if (!model.isOpen() && !model.isBusy() && idle > LOCK_AFTER) {
+            forgetTyped();
+            return false;
+        }
         mustLock = model.isOpen() && (mustLock || idle > LOCK_AFTER || now - lastTick > SLEPT);
         if (!mustLock || model.isWriting()) {
             return false;
@@ -259,27 +269,50 @@ public class App extends Application implements Model.View {
         return true;
     }
 
+    /** A password that was typed but never used, or a draft it has opened. */
+    private void forgetTyped() {
+        boolean isTyped = password != null && !password.getText().isEmpty();
+        if (model.holdsFoundDraft()) {
+            model.lock();
+        } else if (isTyped) {
+            password.clear();
+            Memory.wipe();
+        }
+    }
+
+    /** Less than each system waits: Windows 2 seconds, Linux 5 as a rule, macOS 30. */
+    private static final long MOST_PATIENCE =
+            switch (System.getProperty("os.name").toLowerCase(Locale.ROOT).charAt(0)) {
+                case 'w' -> 1_200_000_000L;
+                case 'm' -> 15_000_000_000L;
+                default -> 3_000_000_000L;
+            };
+
     /** Nothing that opens the passwords may be in what the system now writes to disk. */
     void beforeSleep(Runnable ready) {
-        long until = System.nanoTime() + 1_000_000_000;
+        long until = System.nanoTime() + MOST_PATIENCE;
         Platform.runLater(() -> lockForSleep(until, ready));
     }
 
     private void lockForSleep(long until, Runnable ready) {
-        if (model.isWriting() && System.nanoTime() < until) {
+        // Writing needs no key once the new file is encrypted, and goes on after the locking.
+        if (model.isEncrypting() && System.nanoTime() < until) {
             PauseTransition soon = new PauseTransition(Duration.millis(50));
             soon.setOnFinished(e -> lockForSleep(until, ready));
             soon.play();
             return;
         }
         try {
-            Clip.clear();
-            if (password != null) {
-                password.clear();
-            }
-            model.lock(); // what is still being written is written to the end
+            model.lock();
         } finally {
-            Memory.wipeNow(ready);
+            try {
+                if (password != null) {
+                    password.clear();
+                }
+                Clip.clear();
+            } finally {
+                Memory.wipeNow(ready);
+            }
         }
     }
 
@@ -301,7 +334,7 @@ public class App extends Application implements Model.View {
         passwordItem = item("menu.password", null, this::askForNewPassword);
         keyFileItem = item("menu.keyfile", null, this::showKeyFile);
         lockItem = item("menu.lock", "Shortcut+L", model::lock);
-        searchItem = item("menu.search", "Shortcut+F", search::requestFocus);
+        searchItem = item("menu.search", "Shortcut+F", () -> search.requestFocus());
         copyUserItem = item("menu.copyUser", "Shortcut+B", () -> copy(true));
         copyPasswordItem = item("menu.copyPassword", "Shortcut+Shift+C", () -> copy(false));
         editItem = item("edit", "Shortcut+E", model::edit);
@@ -340,7 +373,9 @@ public class App extends Application implements Model.View {
                         new SeparatorMenuItem(),
                         copyUserItem,
                         copyPasswordItem);
-        MenuBar bar = new MenuBar(file, entry);
+        Menu help = new Menu(text("help"));
+        help.getItems().add(item("menu.about", null, this::showAbout));
+        MenuBar bar = new MenuBar(file, entry, help);
         bar.setUseSystemMenuBar(true);
         return bar;
     }
@@ -462,6 +497,7 @@ public class App extends Application implements Model.View {
             top.restoreFocus();
         }
         if (model.isOpen()) {
+            wasOpen = true;
             if (password != null) {
                 password.clear();
                 password = null;
@@ -476,10 +512,11 @@ public class App extends Application implements Model.View {
                 search.requestFocus();
             }
         } else {
-            list.getItems().clear();
-            detail.getChildren().clear();
-            search.clear();
-            showCopied(null);
+            if (wasOpen) {
+                wasOpen = false;
+                shown = null;
+                openView = makeOpenView();
+            }
             String typed = password == null ? "" : password.getText();
             standard = null;
             center.getChildren().setAll(makeLockedView());
@@ -559,6 +596,12 @@ public class App extends Application implements Model.View {
                         model.isBackup()
                                 ? wide(text("backup.back"), model::backToOwnFile)
                                 : wide(text("choose.other"), this::chooseFile));
+        if (isLimited) {
+            box.getChildren().add(Sheet.label(text("limited"), "muted", "middle"));
+        }
+        if (About.isOld()) {
+            box.getChildren().add(Sheet.label(text("about.old", About.PLACE), "muted", "middle"));
+        }
         return box;
     }
 
@@ -607,6 +650,12 @@ public class App extends Application implements Model.View {
     }
 
     private Region makeOpenView() {
+        search = new Inputs.Line();
+        list = new ListView<>();
+        detail = new StackPane();
+        notice = Sheet.label("", "notice");
+        copied = Sheet.label("", "copied");
+        lockButton = new Button();
         search.setPromptText(text("search"));
         search.setAccessibleText(text("search"));
         search.textProperty()
@@ -654,7 +703,7 @@ public class App extends Application implements Model.View {
     }
 
     private Button newButton;
-    private final Button lockButton = new Button();
+    private Button lockButton;
 
     private static final class EntryCell extends ListCell<Entry> {
         private final Label title = new Label();
@@ -675,7 +724,8 @@ public class App extends Application implements Model.View {
                 return;
             }
             title.setText(titleOf(entry));
-            more.setText(entry.userName().isEmpty() ? entry.path() : entry.userName());
+            more.setText(
+                    Entry.oneLine(entry.userName().isEmpty() ? entry.path() : entry.userName()));
             more.setVisible(!more.getText().isEmpty());
             more.setManaged(more.isVisible());
             setAccessibleText(
@@ -695,7 +745,7 @@ public class App extends Application implements Model.View {
     }
 
     private static String titleOf(Entry entry) {
-        return entry.title().isEmpty() ? text("noTitle") : entry.title();
+        return entry.title().isEmpty() ? text("noTitle") : Entry.oneLine(entry.title());
     }
 
     private void showList() {
@@ -726,7 +776,7 @@ public class App extends Application implements Model.View {
         list.setPlaceholder(Sheet.label(none, "muted"));
         newButton.setVisible(!model.isBackup());
         newButton.setManaged(!model.isBackup());
-        newButton.setDisable(busy.get());
+        newButton.setDisable(busy.get() || model.isDoubtful());
         String message = model.isBackup() ? text("backup") : model.notice();
         notice.setText(message == null ? "" : message);
         notice.setVisible(message != null);
@@ -783,23 +833,24 @@ public class App extends Application implements Model.View {
             detail.getChildren().setAll(Sheet.label(text("pick"), "muted"));
             return;
         }
-        if (entry == shown && !detail.getChildren().isEmpty() && detailBusy == busy.get()) {
+        boolean isFixed = busy.get() || model.isDoubtful();
+        if (entry == shown && !detail.getChildren().isEmpty() && detailBusy == isFixed) {
             return; // what is shown stays shown
         }
         shown = entry;
         forgetShown();
-        detailBusy = busy.get();
+        detailBusy = isFixed;
         VBox box = new VBox(14);
         box.getStyleClass().add("detail");
         box.getChildren().add(Sheet.label(titleOf(entry), "heading"));
         if (!entry.path().isEmpty()) {
-            box.getChildren().add(Sheet.label(entry.path(), "muted"));
+            box.getChildren().add(Sheet.label(Entry.oneLine(entry.path()), "muted"));
         }
         addRow(box, text("userName"), Secret.plain(entry.userName()), false);
         addRow(box, text("password"), entry.password(), true);
         addRow(box, text("url"), Secret.plain(entry.url()), false);
         for (Extra extra : entry.extras()) {
-            addRow(box, extra.name(), extra.value(), extra.hidden());
+            addRow(box, Entry.oneLine(extra.name()), extra.value(), extra.hidden());
         }
         addRow(box, text("notes"), Secret.plain(entry.notes()), false);
         addRow(box, text("previous"), entry.previousPassword(), true);
@@ -811,8 +862,8 @@ public class App extends Application implements Model.View {
             edit.setOnAction(e -> model.edit());
             Button trash = new Button(text("delete"));
             trash.setOnAction(e -> askForTrash());
-            edit.setDisable(busy.get());
-            trash.setDisable(busy.get());
+            edit.setDisable(busy.get() || model.isDoubtful());
+            trash.setDisable(busy.get() || model.isDoubtful());
             box.getChildren().add(new HBox(8, edit, trash));
             if (busy.get()) {
                 box.getChildren().add(Sheet.label(text("working"), "muted"));
@@ -833,12 +884,22 @@ public class App extends Application implements Model.View {
         }
     }
 
+    /** In lines, as notes have them; what is copied stays as it is. */
+    private static String visible(Secret value) {
+        StringBuilder all = new StringBuilder();
+        for (String line : value.text().split("\\R", -1)) {
+            all.append(all.isEmpty() ? "" : "\n");
+            all.append(Entry.oneLine(line.replace("\t", "    ")));
+        }
+        return all.toString();
+    }
+
     /** Decrypted only when it is shown or copied. */
     private void addRow(VBox box, String name, Secret value, boolean isHidden) {
         if (value.isEmpty()) {
             return;
         }
-        Label content = Sheet.label(isHidden ? DOTS : value.text());
+        Label content = Sheet.label(isHidden ? DOTS : visible(value));
         content.setMaxWidth(Double.MAX_VALUE);
         HBox.setHgrow(content, Priority.ALWAYS);
         HBox row = new HBox(8, content);
@@ -850,7 +911,7 @@ public class App extends Application implements Model.View {
             show.setOnAction(
                     e -> {
                         boolean isShown = !content.getText().equals(DOTS);
-                        content.setText(isShown ? DOTS : value.text());
+                        content.setText(isShown ? DOTS : visible(value));
                         wasShown = true;
                         if (isShown) {
                             forgetShown();
@@ -927,6 +988,9 @@ public class App extends Application implements Model.View {
         } else if (mainFocus == null || !mainFocus.restore()) {
             list.requestFocus();
         }
+        if (sheets().isEmpty()) {
+            mainFocus = null;
+        }
         activate();
         if (wasEditor) {
             model.editorClosed();
@@ -958,6 +1022,7 @@ public class App extends Application implements Model.View {
     public void closeDialogs() {
         sheets().clear();
         editor = null;
+        mainFocus = null; // what was shown hangs on it
         sheetsChanged();
         activate();
     }
@@ -978,6 +1043,32 @@ public class App extends Application implements Model.View {
                             close(sheet);
                             seen.run();
                         }));
+    }
+
+    private void showAbout() {
+        info(text("app") + " " + About.version(), text("about.text", About.java(), About.PLACE), () -> {});
+    }
+
+    @Override
+    public void question(
+            String title, String text, String yes, String no, Runnable action, Runnable otherwise) {
+        Sheet sheet = new Sheet(title, busy);
+        sheet.addText(text);
+        Button first =
+                sheet.addCancel(
+                        no,
+                        () -> {
+                            close(sheet);
+                            otherwise.run();
+                        });
+        sheet.setFirst(first);
+        sheet.addButton(
+                yes,
+                () -> {
+                    close(sheet);
+                    action.run();
+                });
+        open(sheet);
     }
 
     /** The harmless answer is marked: what is asked for here cannot be taken back. */

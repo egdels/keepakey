@@ -45,6 +45,7 @@ final class Blake2b {
         for (long word : h) {
             output.putLong(word);
         }
+        Bytes.wipe(input.array()); // Argon2 gives the password's hash
         return java.util.Arrays.copyOf(output.array(), length);
     }
 

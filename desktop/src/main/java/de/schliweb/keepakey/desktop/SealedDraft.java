@@ -21,8 +21,8 @@ import javax.crypto.spec.SecretKeySpec;
 
 /**
  * What was being typed when the app locked itself, for after the unlocking: in memory only, and
- * encrypted with a key made of the database's. Making it is slow on purpose, so that a picture of
- * the memory does not make guessing the password any faster than the file itself does.
+ * encrypted with a key made of the database's. Making it is slow on purpose, as slow as RFC 9106
+ * recommends, so that a picture of the memory does not make guessing the password easy.
  */
 final class SealedDraft {
     /**

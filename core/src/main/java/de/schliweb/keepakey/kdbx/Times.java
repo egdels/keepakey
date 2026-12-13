@@ -14,6 +14,9 @@ import java.util.Base64;
 final class Times {
     private static final long YEAR_ONE = -62_135_596_800L;
 
+    /** No date is longer, and looking through a huge one could take forever. */
+    private static final int MAX_LENGTH = 64;
+
     private Times() {}
 
     static String seconds(Instant date) {
@@ -26,6 +29,9 @@ final class Times {
      */
     static Instant parse(String text) {
         String date = text.trim();
+        if (date.length() > MAX_LENGTH) {
+            return null;
+        }
         try {
             if (date.indexOf('-') > 0) {
                 // KeePass writes UTC; a date that does not say so is meant the same.

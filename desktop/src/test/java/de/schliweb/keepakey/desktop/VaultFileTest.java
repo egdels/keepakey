@@ -219,4 +219,118 @@ public class VaultFileTest {
         assertEquals(
                 "rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(linked.backups())));
     }
+
+    /** A synchronisation writes while the copies are made, or while the file is held. */
+    @Test
+    public void neverOverwritesAChangeMadeWhileWriting() throws Exception {
+        byte[] large = new byte[60_000_000];
+        for (int wait : new int[] {20, 60, 120, 200}) {
+            Files.writeString(file.path(), "alt");
+            file.read();
+            Thread other =
+                    new Thread(
+                            () -> {
+                                try {
+                                    Thread.sleep(wait);
+                                    Files.writeString(file.path(), "fremd");
+                                } catch (Exception e) {
+                                    throw new AssertionError(e);
+                                }
+                            });
+            other.start();
+            boolean isWritten = false;
+            try {
+                file.write(large, NOW);
+                isWritten = true;
+            } catch (Problem e) {
+                assertTrue(
+                        "" + e.kind(),
+                        e.kind() == Problem.Kind.CHANGED_ELSEWHERE
+                                || e.kind() == Problem.Kind.UNCERTAIN);
+            }
+            other.join();
+            assertTrue(isWritten || text(file.path()).equals("fremd"));
+        }
+    }
+
+    @Test
+    public void theNewestStateStaysUntilTheWarningIsConfirmed() throws Exception {
+        write("neu");
+        assertTrue(file.keep("alt".getBytes(), NOW));
+        for (int i = 0; i < 40; i++) {
+            file.keep(("fremd " + i).getBytes(), NOW);
+        }
+        assertTrue(copies().contains("neu"));
+        file.acknowledge();
+        file.keep("noch eins".getBytes(), NOW);
+        file.keep("und noch eins".getBytes(), NOW);
+        assertFalse(copies().contains("neu"));
+    }
+
+    /** After a power cut the list may be empty or cut off. */
+    @Test
+    public void aLostListIsMadeAgainFromTheCopies() throws Exception {
+        write("neu");
+        write("neuer");
+        Files.write(file.backups().resolve("states.txt"), new byte[0]);
+        assertTrue(file.keep("neu".getBytes(), NOW));
+        assertTrue(file.isCertainlyOlder());
+    }
+
+    @Test
+    public void anUnknownStateWithOlderDatesIsNoticed() throws Exception {
+        file.describe("eins", NOW);
+        write("neu");
+        file.describe("eins", NOW.minusSeconds(60));
+        assertTrue(file.keep("nie gesehen".getBytes(), NOW));
+        assertFalse(file.isCertainlyOlder());
+        file.acknowledge();
+        file.describe("ein anderes", NOW.minusSeconds(60));
+        assertFalse(file.keep("eine andere Datenbank".getBytes(), NOW));
+    }
+
+    @Test
+    public void whatACrashLeftBehindIsRemoved() throws Exception {
+        Path old = Files.writeString(folder.resolve(".keepakey1.tmp"), "x");
+        Path young = Files.writeString(folder.resolve(".keepakey2.tmp"), "x");
+        Path foreign = Files.writeString(folder.resolve("x.tmp"), "x");
+        for (Path one : List.of(old, foreign)) {
+            Files.setLastModifiedTime(
+                    one, java.nio.file.attribute.FileTime.from(Instant.now().minusSeconds(7200)));
+        }
+        write("neu");
+        assertFalse(Files.exists(old));
+        assertTrue(Files.exists(young) && Files.exists(foreign));
+    }
+
+    private void read(String text, int seconds) throws Exception {
+        file.describe("eins", NOW.plusSeconds(seconds));
+        file.keep(text.getBytes(), NOW);
+    }
+
+    @Test
+    public void theWarningEndsWhenTheRightFileIsBack() throws Exception {
+        read("N", 0);
+        read("X", -999);
+        assertTrue(file.hasComeBack());
+        read("N", 0);
+        assertFalse(file.hasComeBack());
+        read("X", -999);
+        assertTrue("and begins again", file.hasComeBack());
+        file.acknowledge();
+        read("X", -999);
+        assertFalse(file.hasComeBack());
+        read("N", 0);
+        assertFalse("the right one is never an older one", file.hasComeBack());
+    }
+
+    @Test
+    public void anInterruptionDoesNotEndTheWarning() throws Exception {
+        read("N", 0);
+        byte[] last = Files.readAllBytes(file.backups().resolve("last.txt"));
+        read("X", -999);
+        Files.write(file.backups().resolve("last.txt"), last);
+        read("X", -999);
+        assertTrue(file.hasComeBack());
+    }
 }

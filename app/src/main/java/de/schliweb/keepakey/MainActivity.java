@@ -1,6 +1,8 @@
 package de.schliweb.keepakey;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.KeyguardManager;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -17,6 +19,7 @@ import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.text.Editable;
@@ -42,7 +45,6 @@ import de.schliweb.keepakey.kdbx.KdbxException;
 import de.schliweb.keepakey.kdbx.KeyFile;
 import de.schliweb.keepakey.kdbx.Secret;
 import de.schliweb.keepakey.kdbx.Vault;
-import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -89,8 +91,24 @@ public final class MainActivity extends Activity {
     private LastCopy lastCopy;
     private KeyFileStore keyFile;
 
-    /** The password has changed, so the quick unlocking is to be set up with the new one. */
-    private boolean renewQuick;
+    private static final String NEEDS_KEY_FILE = "needs_key_file";
+    private static final String TOLD_WEAK = "told_weak";
+
+    /** The file itself while the last copy is shown instead, or null; see {@link #accept}. */
+    private Outcome doubtful;
+
+    private AlertDialog question;
+
+    /** Something was decrypted in this process. */
+    private static boolean hadSecrets;
+
+    /** How many of this class can be seen: Android may replace one, e.g. when the colors change. */
+    private static int visible;
+
+    /** The system shows its files; the app comes back from there. */
+    private static boolean isChoosing;
+
+    private final Runnable end = this::end;
 
     private CancellationSignal prompt;
     private List<Entry> entries;
@@ -143,7 +161,6 @@ public final class MainActivity extends Activity {
                 .setOnClickListener(
                         v -> {
                             if (!((CheckBox) v).isChecked()) {
-                                renewQuick = false;
                                 quick.forget();
                                 showFile();
                             }
@@ -178,6 +195,18 @@ public final class MainActivity extends Activity {
                         listenForBack();
                     }
                 });
+        findViewById(R.id.accept)
+                .setOnClickListener(
+                        v -> {
+                            if (doubtful != null) {
+                                accept();
+                            } else { // it may have got one elsewhere
+                                choose(CHOOSE_KEY_FILE);
+                            }
+                        });
+        findViewById(R.id.forget).setOnClickListener(v -> askToForget());
+        this.<TextView>findViewById(R.id.version)
+                .setText(getString(R.string.version, BuildConfig.VERSION_NAME));
         findViewById(R.id.lock).setOnClickListener(v -> lock());
         findViewById(R.id.lock_detail).setOnClickListener(v -> lock());
         findViewById(R.id.back).setOnClickListener(v -> closeEntry());
@@ -209,7 +238,9 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         started = true;
-        LockAlarm.cancel(this);
+        visible++;
+        handler.removeCallbacks(end);
+        ClipboardCleaner.lockNoMore(this);
         if (entries != null && SystemClock.elapsedRealtime() >= lockAt) {
             lock(); // the app was frozen in the background when it was time
         }
@@ -227,11 +258,27 @@ public final class MainActivity extends Activity {
     protected void onStop() {
         super.onStop();
         started = false;
+        visible--;
         if (entries != null) {
             lockIn(LOCK_AFTER_LEAVING);
-            LockAlarm.set(this, LOCK_AFTER_LEAVING);
+            ClipboardCleaner.lockLater(this, LOCK_AFTER_LEAVING);
         } else {
             lock(); // also forgets a password typed halfway
+        }
+    }
+
+    /** Android then clears the whole memory, also what Java has not yet let go of. */
+    private void end() {
+        if (visible == 0 && !isChoosing) {
+            Process.killProcess(Process.myPid());
+        }
+    }
+
+    /** A moment later, for Android to note that the app was left. */
+    private void endIfLeft() {
+        if (hadSecrets && visible == 0 && !isChoosing) {
+            handler.removeCallbacks(end);
+            handler.postDelayed(end, 500);
         }
     }
 
@@ -239,7 +286,7 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         unregisterReceiver(screenOff);
-        LockAlarm.cancel(this);
+        ClipboardCleaner.lockNoMore(this);
         lock();
     }
 
@@ -276,6 +323,7 @@ public final class MainActivity extends Activity {
                         .setType("*/*"); // Android knows no type for .kdbx
         try {
             startActivityForResult(intent, what);
+            isChoosing = true;
         } catch (ActivityNotFoundException e) {
             error(R.string.error_file);
         }
@@ -284,6 +332,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        isChoosing = false;
         if (result != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
@@ -309,8 +358,8 @@ public final class MainActivity extends Activity {
         }
         if (!chosen.equals(before)) {
             quick.forget();
-            renewQuick = false;
             lastCopy.forget();
+            settings.edit().remove(NEEDS_KEY_FILE).remove(TOLD_WEAK).apply();
             this.<TextView>findViewById(R.id.file).setText("");
         }
         settings.edit().putString("file", chosen.toString()).apply();
@@ -327,20 +376,29 @@ public final class MainActivity extends Activity {
         new Thread(
                         () -> {
                             int message = R.string.key_file_set;
+                            byte[] bytes = {};
+                            byte[] key = {};
                             try (InputStream in = getContentResolver().openInputStream(chosen)) {
                                 if (in == null) {
                                     throw new FileNotFoundException();
                                 }
-                                byte[] bytes = readSome(in);
+                                bytes = readSome(in);
                                 if (bytes.length == 0 || bytes.length > MAX_KEY_FILE) {
                                     throw new IOException();
                                 }
-                                keyFile.store(KeyFile.key(bytes));
+                                key = KeyFile.key(bytes);
+                                keyFile.store(key);
+                                if (keyFile.isSoftware()) {
+                                    message = R.string.key_file_set_software;
+                                }
                             } catch (GeneralSecurityException
                                     | IOException
                                     | KdbxException
                                     | RuntimeException e) {
                                 message = R.string.error_key_file;
+                            } finally {
+                                Arrays.fill(bytes, (byte) 0);
+                                Arrays.fill(key, (byte) 0);
                             }
                             int text = message;
                             handler.post(
@@ -358,14 +416,19 @@ public final class MainActivity extends Activity {
     }
 
     private static byte[] readSome(InputStream in) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buffer = new byte[16384];
-        int n = in.read(buffer);
-        while (n >= 0 && out.size() <= MAX_KEY_FILE) {
-            out.write(buffer, 0, n);
-            n = in.read(buffer);
+        byte[] all = new byte[16384];
+        int size = 0;
+        for (int n = 0; n >= 0 && size <= MAX_KEY_FILE; n = in.read(all, size, all.length - size)) {
+            size += n;
+            if (size == all.length) {
+                byte[] larger = Arrays.copyOf(all, 2 * size);
+                Arrays.fill(all, (byte) 0);
+                all = larger;
+            }
         }
-        return out.toByteArray();
+        byte[] found = Arrays.copyOf(all, size);
+        Arrays.fill(all, (byte) 0);
+        return found;
     }
 
     /** The file's name and date, so that an old copy is not mistaken for the current file. */
@@ -391,10 +454,12 @@ public final class MainActivity extends Activity {
         }
         visible(R.id.master, file != null);
         visible(R.id.choose, file != null);
+        visible(R.id.forget, file != null || keyFile.isSet());
+        visible(R.id.no_screen_lock, !getSystemService(KeyguardManager.class).isDeviceSecure());
         boolean available = file != null && quick.isAvailable();
         visible(R.id.quick, available);
         visible(R.id.biometric, available && quick.isSet());
-        this.<CheckBox>findViewById(R.id.quick).setChecked(quick.isSet() || renewQuick);
+        this.<CheckBox>findViewById(R.id.quick).setChecked(quick.isSet());
         this.<Button>findViewById(R.id.unlock)
                 .setText(file == null ? R.string.choose_file : R.string.unlock);
     }
@@ -435,18 +500,71 @@ public final class MainActivity extends Activity {
      * What came of an attempt to unlock: the entries, or the message why not.
      *
      * @param changed when one of them was last changed, or null
+     * @param key which of the keys it was
+     * @param withKeyFile whether that key was made with the key file
+     * @param warning what is wrong with it, or 0
+     * @param file the file as it is, if it is to be accepted only by the user
+     * @param other what is in the file, if this is the last copy and the file can be opened too
      */
     private record Outcome(
-            Vault vault, List<Entry> entries, Instant changed, boolean isOldCopy, int error) {
-        static Outcome of(byte[] database, byte[] key, boolean isOldCopy) throws KdbxException {
-            Vault vault = Vault.open(database, key);
-            vault.forgetKey();
-            return new Outcome(vault, vault.entries(), vault.lastChange(), isOldCopy, 0);
+            Vault vault,
+            List<Entry> entries,
+            Instant changed,
+            boolean isWeak,
+            int key,
+            boolean withKeyFile,
+            int warning,
+            byte[] file,
+            Outcome other,
+            int error) {
+        static Outcome failed(int error) {
+            return new Outcome(null, null, null, false, 0, false, 0, null, null, error);
+        }
+
+        /** With the first of the keys that fits. */
+        static Outcome of(byte[] database, List<byte[]> keys, boolean firstIsWithKeyFile)
+                throws KdbxException {
+            KdbxException first = null;
+            for (int i = 0; i < keys.size(); i++) {
+                Vault vault = null;
+                try {
+                    vault = Vault.open(database, keys.get(i));
+                    boolean isWeak = vault.isWeak() || vault.isUnproven();
+                    vault.forgetKey();
+                    return new Outcome(
+                            vault,
+                            vault.entries(),
+                            vault.lastChange(),
+                            isWeak,
+                            i,
+                            firstIsWithKeyFile && i == 0,
+                            0,
+                            null,
+                            null,
+                            0);
+                } catch (KdbxException e) {
+                    if (vault != null) {
+                        vault.forget();
+                    }
+                    first = first == null ? e : first;
+                    if (!isWrongKey(message(e.reason()))) {
+                        break;
+                    }
+                }
+            }
+            throw first;
+        }
+
+        Outcome with(int warning, byte[] file, Outcome other) {
+            return new Outcome(vault, entries, changed, isWeak, key, withKeyFile, warning, file, other, error);
         }
 
         void forget() {
             if (vault != null) {
                 vault.forget();
+            }
+            if (other != null) {
+                other.forget();
             }
         }
 
@@ -456,32 +574,79 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private Outcome open(Uri file, byte[] key) {
+    /**
+     * @param withKeyFile whether the first key was made with the key file
+     */
+    private Outcome open(Uri file, List<byte[]> keys, boolean withKeyFile) {
+        byte[] bytes = null;
         int error;
         try {
-            byte[] bytes = readFile(file);
-            Outcome outcome = Outcome.of(bytes, key, false);
-            try {
-                lastCopy.write(bytes);
-            } catch (IOException e) {
-                // then without; the file itself is there
+            bytes = readFile(file);
+            Outcome now = Outcome.of(bytes, keys, withKeyFile);
+            boolean isOlder = lastCopy.isOlder(bytes, now.vault());
+            // Whoever can write to the place the file comes from could bring back a state from
+            // before the key file, which the password alone opens.
+            boolean isKeyFileLost =
+                    settings.getBoolean(NEEDS_KEY_FILE, false)
+                            && !now.withKeyFile();
+            if (isOlder || isKeyFileLost) {
+                int warning = isKeyFileLost ? R.string.key_file_lost : R.string.older;
+                Outcome last = openLast(keys, withKeyFile, null);
+                return last == null
+                        ? now.with(warning, bytes, null)
+                        : last.with(warning, bytes, now);
             }
-            return outcome;
+            remember(bytes, now.vault(), now.withKeyFile());
+            return now;
         } catch (KdbxException e) {
             error = message(e.reason());
         } catch (IOException | RuntimeException e) {
             error = R.string.error_file;
+        } catch (OutOfMemoryError | StackOverflowError e) {
+            return Outcome.failed(R.string.error_memory);
         }
-        if (error == R.string.error_file
-                || error == R.string.error_damaged
-                || error == R.string.error_not_kdbx) {
-            try {
-                return Outcome.of(lastCopy.read(), key, true);
-            } catch (KdbxException | IOException | RuntimeException e) {
-                // no copy, or not for this password: the file's own problem counts
+        if (error != R.string.error_memory && error != R.string.error_unsupported) {
+            Outcome last = openLast(keys, withKeyFile, bytes);
+            if (last != null) {
+                return last.with(isWrongKey(error) ? R.string.changed : R.string.old_copy, null, null);
             }
         }
-        return new Outcome(null, null, null, false, error);
+        return Outcome.failed(error);
+    }
+
+    /** Null if there is none, or only the same as {@code database}, or not for these keys. */
+    private Outcome openLast(List<byte[]> keys, boolean withKeyFile, byte[] database) {
+        try {
+            byte[] last = lastCopy.read();
+            return Arrays.equals(last, database) ? null : Outcome.of(last, keys, withKeyFile);
+        } catch (KdbxException | IOException | RuntimeException | OutOfMemoryError e) {
+            return null; // the file's own problem counts
+        }
+    }
+
+    private void remember(byte[] database, Vault vault, boolean withKeyFile) {
+        try {
+            lastCopy.write(database, vault);
+        } catch (IOException e) {
+            // then without; the file itself is there
+        }
+        settings.edit().putBoolean(NEEDS_KEY_FILE, withKeyFile).apply();
+    }
+
+    /** The user says that the file is right: an older state, or one without the key file. */
+    private void accept() {
+        Outcome file = doubtful;
+        if (file == null || entries == null) {
+            return;
+        }
+        touched();
+        doubtful = null;
+        Outcome now = file.other() == null ? file : file.other();
+        if (file.other() != null) {
+            vault.forget();
+        }
+        remember(file.file(), now.vault(), now.withKeyFile());
+        show(now.with(0, null, null));
     }
 
     // ------------------------------------------------------------ locking
@@ -496,41 +661,30 @@ public final class MainActivity extends Activity {
         // With the key file, and without: it may have been removed from the database, or belong
         // to another one.
         byte[] second = keyFile.load();
-        if (second == null) {
-            unlock(Vault.key(password, null), null, false);
-        } else {
-            unlock(Vault.key(password.clone(), second), Vault.key(password, null), false);
+        List<byte[]> keys = new ArrayList<>();
+        if (second != null) {
+            keys.add(Vault.key(password.clone(), second));
             Arrays.fill(second, (byte) 0);
         }
+        keys.add(Vault.key(password, null));
+        unlock(keys, second != null, false);
     }
 
-    /**
-     * Overwrites the keys when done, unless one is handed on to set up the quick unlocking.
-     *
-     * @param other tried if {@code key} does not fit; may be null
-     */
-    private void unlock(byte[] key, byte[] other, boolean quickly) {
+    /** Overwrites the keys when done, unless one is handed on to set up the quick unlocking. */
+    private void unlock(List<byte[]> keys, boolean withKeyFile, boolean quickly) {
         Uri file = file();
         int mine = ++attempt;
+        hadSecrets = true;
         visible(R.id.error, false);
         visible(R.id.key_file, false);
         busy(true);
         worker =
                 new Thread(
                         () -> {
-                            Outcome outcome = open(file, key);
-                            if (other != null && isWrongKey(outcome.error())) {
-                                Outcome second = open(file, other);
-                                if (second.error() == 0) {
-                                    Arrays.fill(key, (byte) 0);
-                                    handler.post(() -> unlocked(mine, second, other, quickly));
-                                    return;
-                                }
-                            }
-                            if (other != null) {
-                                Arrays.fill(other, (byte) 0);
-                            }
-                            handler.post(() -> unlocked(mine, outcome, key, quickly));
+                            Outcome outcome = open(file, keys, withKeyFile);
+                            byte[] right = keys.remove(outcome.key());
+                            keys.forEach(one -> Arrays.fill(one, (byte) 0));
+                            handler.post(() -> unlocked(mine, outcome, right, quickly));
                         },
                         "unlock");
         worker.start();
@@ -561,15 +715,10 @@ public final class MainActivity extends Activity {
         int error = outcome.error();
         if (error != 0) {
             Arrays.fill(key, (byte) 0);
-            if (quickly && error == R.string.error_password) {
-                quick.forget();
-                renewQuick = true;
-                showFile();
+            if (quickly && isWrongKey(error)) {
+                quick.setStale(); // entering the right password replaces the saved key
                 error(R.string.quick_changed);
             } else {
-                // The saved key stays if the file may only be incomplete; if the password really
-                // is another one, entering it replaces the key.
-                renewQuick |= quickly && error == R.string.error_password_or_damaged;
                 error(error);
             }
             if (isWrongKey(error)) {
@@ -577,35 +726,96 @@ public final class MainActivity extends Activity {
                 this.<Button>findViewById(R.id.key_file)
                         .setText(keyFile.isSet() ? R.string.other_key_file : R.string.key_file);
                 EditText master = findViewById(R.id.master);
-                master.setText(""); // or the next attempt would be added to this one
+                empty(R.id.master); // or the next attempt would be added to this one
                 master.requestFocus();
                 getSystemService(InputMethodManager.class).showSoftInput(master, 0);
             }
             return;
         }
+        if (quickly && outcome.warning() == R.string.changed) {
+            quick.setStale();
+        }
         boolean setUp =
                 !quickly
-                        && (!quick.isSet() || renewQuick)
+                        && outcome.warning() == 0
+                        && (!quick.isSet() || quick.isStale())
                         && quick.isAvailable()
                         && this.<CheckBox>findViewById(R.id.quick).isChecked();
-        this.<EditText>findViewById(R.id.master).setText("");
+        empty(R.id.master);
         hideKeyboard();
-        vault = outcome.vault();
-        entries = outcome.entries();
-        TextView notice = findViewById(R.id.notice);
-        Instant changed = outcome.changed();
-        String when = changed == null ? "?" : date(changed.toEpochMilli());
-        notice.setText(getString(outcome.isOldCopy() ? R.string.old_copy : R.string.last_change, when));
-        notice.setTextColor(getColor(outcome.isOldCopy() ? R.color.error : R.color.muted));
-        visible(R.id.notice, !entries.isEmpty());
+        doubtful = outcome.file() == null ? null : outcome;
         lockIn(LOCK_AFTER_IDLE);
-        filter();
-        show(R.id.list_pane);
+        show(outcome);
         if (setUp) {
-            setUpQuickUnlock(key);
+            setUpQuickUnlock(key, outcome.withKeyFile());
         } else {
             Arrays.fill(key, (byte) 0);
         }
+    }
+
+    private void show(Outcome outcome) {
+        vault = outcome.vault();
+        entries = outcome.entries();
+        Instant changed = outcome.changed();
+        String when = changed == null ? "?" : date(changed.toEpochMilli());
+        boolean isWarning = outcome.warning() != 0;
+        String text = getString(R.string.last_change, when);
+        if (isWarning) {
+            text = getString(outcome.warning()) + "\n" + text;
+            if (outcome.other() != null) {
+                text = getString(outcome.warning()) + " " + getString(R.string.shown_last, when);
+            }
+        } else if (outcome.isWeak() && !settings.getBoolean(TOLD_WEAK, false)) {
+            settings.edit().putBoolean(TOLD_WEAK, true).apply();
+            text += "\n" + getString(R.string.weak);
+        }
+        TextView notice = findViewById(R.id.notice);
+        notice.setText(text);
+        notice.setTextColor(getColor(isWarning ? R.color.error : R.color.muted));
+        visible(R.id.notice, isWarning || !entries.isEmpty());
+        boolean isChanged = outcome.warning() == R.string.changed;
+        visible(R.id.accept, doubtful != null || isChanged);
+        int button = R.string.accept;
+        if (isChanged) {
+            button = keyFile.isSet() ? R.string.other_key_file : R.string.key_file;
+        } else if (outcome.warning() == R.string.key_file_lost) {
+            button = R.string.accept_no_key_file;
+        }
+        this.<Button>findViewById(R.id.accept).setText(button);
+        filter();
+        show(R.id.list_pane);
+    }
+
+    // ------------------------------------------------------------ giving the device away
+
+    private void askToForget() {
+        question =
+                new AlertDialog.Builder(this)
+                        .setTitle(R.string.forget_title)
+                        .setMessage(R.string.forget_text)
+                        .setNegativeButton(R.string.cancel, null)
+                        .setPositiveButton(R.string.forget, (dialog, which) -> forgetAll())
+                        .create();
+        question.show();
+    }
+
+    private void forgetAll() {
+        lock();
+        Uri file = file();
+        if (file != null) {
+            try {
+                getContentResolver()
+                        .releasePersistableUriPermission(
+                                file, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException e) {
+                // was not a lasting one
+            }
+        }
+        quick.forget();
+        keyFile.forget();
+        lastCopy.forget();
+        settings.edit().clear().apply();
+        showFile();
     }
 
     // ------------------------------------------------------------ fingerprint or face
@@ -637,12 +847,16 @@ public final class MainActivity extends Activity {
                 R.string.quick_unlock,
                 R.string.quick_password,
                 cipher,
-                released -> unlock(quick.load(released), null, true),
+                released ->
+                        unlock(
+                                new ArrayList<>(List.of(quick.load(released))),
+                                quick.includesKeyFile(),
+                                true),
                 this::quickFailed,
                 () -> {});
     }
 
-    private void setUpQuickUnlock(byte[] key) {
+    private void setUpQuickUnlock(byte[] key, boolean withKeyFile) {
         Consumer<Exception> failed =
                 e -> Toast.makeText(this, R.string.quick_failed, Toast.LENGTH_LONG).show();
         Runnable wipe = () -> Arrays.fill(key, (byte) 0);
@@ -659,8 +873,10 @@ public final class MainActivity extends Activity {
                 R.string.cancel,
                 cipher,
                 released -> {
-                    quick.store(released, key);
-                    renewQuick = false;
+                    quick.store(released, key, withKeyFile);
+                    if (quick.isSoftware()) {
+                        Toast.makeText(this, R.string.quick_software, Toast.LENGTH_LONG).show();
+                    }
                 },
                 failed,
                 wipe);
@@ -734,7 +950,9 @@ public final class MainActivity extends Activity {
     private void error(int message) {
         TextView view = findViewById(R.id.error);
         view.setText(message);
-        view.setTextColor(getColor(message == R.string.key_file_set ? R.color.text : R.color.error));
+        view.setTextColor(getColor(message == R.string.key_file_set
+                                        || message == R.string.key_file_set_software
+                                ? R.color.text : R.color.error));
         visible(R.id.error, true);
     }
 
@@ -745,7 +963,7 @@ public final class MainActivity extends Activity {
             worker.interrupt();
             worker = null;
         }
-        LockAlarm.cancel(this);
+        ClipboardCleaner.lockNoMore(this);
         cancelPrompt();
         handler.removeCallbacks(lockLater);
         entries = null;
@@ -753,19 +971,39 @@ public final class MainActivity extends Activity {
             vault.forget(); // nothing secret can be read any more, whatever is left in memory
             vault = null;
         }
+        if (doubtful != null) {
+            doubtful.forget();
+            doubtful = null;
+        }
+        if (question != null) {
+            question.dismiss();
+            question = null;
+        }
         shown.clear();
         adapter.notifyDataSetChanged();
         this.<ViewGroup>findViewById(R.id.fields).removeAllViews();
         this.<TextView>findViewById(R.id.title).setText("");
         this.<TextView>findViewById(R.id.path).setText("");
-        // Not getText().clear(), which "undo" could take back.
-        this.<EditText>findViewById(R.id.search).setText("");
-        this.<EditText>findViewById(R.id.master).setText("");
+        empty(R.id.search);
+        empty(R.id.master);
         this.<TextView>findViewById(R.id.notice).setText("");
         visible(R.id.error, false);
         visible(R.id.key_file, false);
+        visible(R.id.accept, false);
         busy(false);
         showFile();
+        if (hadSecrets) {
+            handler.postDelayed(System::gc, 300); // once the screen has let go of it
+        }
+        endIfLeft();
+    }
+
+    /** What was typed is overwritten first; a mere clearing would leave it in memory. */
+    private void empty(int field) {
+        EditText view = findViewById(field);
+        Editable text = view.getText();
+        text.replace(0, text.length(), "\u2007".repeat(text.length()));
+        view.setText(""); // not clear(), which "undo" could take back
     }
 
     // ------------------------------------------------------------ the list
@@ -820,7 +1058,7 @@ public final class MainActivity extends Activity {
             view.<TextView>findViewById(R.id.item_title).setText(title(entry));
             TextView info = view.findViewById(R.id.item_info);
             String between = entry.userName().isEmpty() || entry.path().isEmpty() ? "" : " · ";
-            String text = entry.userName() + between + entry.path();
+            String text = Entry.oneLine(entry.userName() + between + entry.path());
             info.setText(text);
             info.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
             return view;
@@ -828,7 +1066,7 @@ public final class MainActivity extends Activity {
     }
 
     private String title(Entry entry) {
-        return entry.title().isEmpty() ? getString(R.string.no_title) : entry.title();
+        return entry.title().isEmpty() ? getString(R.string.no_title) : Entry.oneLine(entry.title());
     }
 
     // ------------------------------------------------------------ one entry
@@ -838,7 +1076,7 @@ public final class MainActivity extends Activity {
         hideKeyboard();
         findViewById(R.id.search).clearFocus(); // so that the next tap there selects the old text
         this.<TextView>findViewById(R.id.title).setText(title(entry));
-        this.<TextView>findViewById(R.id.path).setText(entry.path());
+        this.<TextView>findViewById(R.id.path).setText(Entry.oneLine(entry.path()));
         visible(R.id.path, !entry.path().isEmpty());
         ViewGroup fields = findViewById(R.id.fields);
         fields.removeAllViews();
@@ -847,7 +1085,7 @@ public final class MainActivity extends Activity {
         addField(fields, getString(R.string.previous_password), entry.previousPassword(), true);
         addField(fields, getString(R.string.url), Secret.plain(entry.url()), false);
         for (Entry.Extra extra : entry.extras()) {
-            addField(fields, extra.name(), extra.value(), extra.hidden());
+            addField(fields, Entry.oneLine(extra.name()), extra.value(), extra.hidden());
         }
         addField(fields, getString(R.string.notes), Secret.plain(entry.notes()), false);
         findViewById(R.id.scroll).scrollTo(0, 0);
@@ -871,7 +1109,7 @@ public final class MainActivity extends Activity {
                         reveal(text, show, name, value, !Boolean.TRUE.equals(show.getTag()));
                     });
         } else {
-            text.setText(value.text());
+            text.setText(visible(value));
             show.setVisibility(View.GONE);
         }
         ImageButton copy = field.findViewById(R.id.field_copy);
@@ -885,8 +1123,18 @@ public final class MainActivity extends Activity {
         fields.addView(field);
     }
 
+    /** In lines, as notes have them; what is copied stays as it is. */
+    private static String visible(Secret value) {
+        StringBuilder all = new StringBuilder();
+        for (String line : value.text().split("\\r\\n|\\r|\\n", -1)) {
+            all.append(all.length() == 0 ? "" : "\n");
+            all.append(Entry.oneLine(line.replace("\t", "    ")));
+        }
+        return all.toString();
+    }
+
     private void reveal(TextView text, ImageButton button, String name, Secret value, boolean on) {
-        text.setText(on ? value.text() : "••••••••"); // always eight: the length is nobody's business
+        text.setText(on ? visible(value) : "••••••••"); // always eight: the length is nobody's business
         text.setContentDescription(on ? null : getString(R.string.hidden));
         button.setTag(on);
         button.setImageResource(on ? R.drawable.ic_hide : R.drawable.ic_show);

@@ -15,14 +15,21 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.nio.file.attribute.UserPrincipal;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -54,6 +61,10 @@ final class Model {
         /** @param seen runs once the user has confirmed it */
         void info(String title, String text, Runnable seen);
 
+        /** Exactly one of the two runs, after the answer. */
+        void question(
+                String title, String text, String yes, String no, Runnable action, Runnable otherwise);
+
         /** Somebody else has written the file; {@code reload} reads it again. */
         void conflict(boolean isEditing);
 
@@ -73,6 +84,11 @@ final class Model {
     private final Settings settings;
     private final View view;
     private ExecutorService worker = makeWorker();
+
+    /** Was writing when the app locked, and goes on until that is done. */
+    private ExecutorService unfinished;
+
+    private long unfinishedSince;
 
     /** Counts the lockings, so that what was started before one has no effect after it. */
     private int attempt;
@@ -95,6 +111,15 @@ final class Model {
     private String notice;
     private boolean offersKeyFile;
     private boolean saysOlder;
+
+    /** The file opened without the key file it should need; see {@link #askAboutKeyFile}. */
+    private boolean isDoubtful;
+
+    /** What was typed and is still needed, to be overwritten when locking. */
+    private Typed typed;
+
+    /** What is being written right now, or null. */
+    private Writing writing;
 
     /** Mostly one; more if one still waits for a former password. */
     private final List<SealedDraft> drafts = new ArrayList<>();
@@ -129,11 +154,29 @@ final class Model {
         return busy && isOpen() && System.nanoTime() - busySince < 30_000_000_000L;
     }
 
+    /** Whether what is being written still needs the key; the rest goes on without after locking. */
+    boolean isEncrypting() {
+        return isWriting() && writing != null && !writing.isEncoded();
+    }
+
+    /** Something is still on its way to the disk, also if the app has locked since. */
+    boolean isSaving() {
+        return isWriting()
+                || unfinished != null
+                        && !unfinished.isTerminated()
+                        && System.nanoTime() - unfinishedSince < 30_000_000_000L;
+    }
+
+    /** Also while locked there may be something that should not stay for long. */
+    boolean holdsFoundDraft() {
+        return !isOpen() && drafts.stream().anyMatch(draft -> draft.open() != null);
+    }
+
     /** What is being written is written to the end; nothing else is waited for. */
     void close() {
-        boolean waits = busy && isOpen();
-        int seconds = isWriting() ? 20 : 2;
-        ExecutorService last = worker;
+        boolean waits = busy && isOpen() || isSaving();
+        int seconds = isSaving() ? 20 : 2;
+        ExecutorService last = busy ? worker : unfinished;
         lock();
         if (waits) {
             try {
@@ -153,8 +196,13 @@ final class Model {
         return backup;
     }
 
+    /** Only looked at, until the user has answered. */
+    boolean isDoubtful() {
+        return isDoubtful;
+    }
+
     boolean canEdit() {
-        return isOpen() && !busy && !backup && view.editing() == null;
+        return isOpen() && !busy && !backup && !isDoubtful && view.editing() == null;
     }
 
     boolean hasDraft() {
@@ -207,8 +255,11 @@ final class Model {
     }
 
     Path backups() {
-        Path own = path == null ? null : new VaultFile(path, settings.backups()).backups();
-        return own != null && Files.isDirectory(own) ? own : settings.backups();
+        if (path == null || (file != null && file.hasRelatives())) {
+            return settings.backups();
+        }
+        Path own = new VaultFile(path, settings.backups()).backups();
+        return Files.isDirectory(own) ? own : settings.backups();
     }
 
     /** For short questions about files: a share that does not answer must not stop the window. */
@@ -274,6 +325,9 @@ final class Model {
             soon(() -> readKeyFile(chosen));
             settings.setKeyFile(chosen.toAbsolutePath().normalize());
             message = null;
+            if (path != null && Nearness.isMaybeNear(chosen, path)) {
+                view.info(text("keyfile.maybeNear.title"), text("keyfile.maybeNear.text"), () -> {});
+            }
         } catch (IOException e) {
             message = text("keyfile.bad");
             offersKeyFile = true;
@@ -305,6 +359,66 @@ final class Model {
         }
     }
 
+    /**
+     * Passwords on their way to a key. A share that does not answer may hold that up for good, so
+     * the locking overwrites them here.
+     */
+    private static final class Typed {
+        private final char[][] texts;
+        private boolean isForgotten;
+
+        Typed(char[]... texts) {
+            this.texts = texts;
+        }
+
+        /** A copy, which {@link Vault#key} overwrites. Never one that is overwritten already. */
+        synchronized char[] take(int number) {
+            if (isForgotten) {
+                throw new CancellationException();
+            }
+            return texts[number].clone();
+        }
+
+        synchronized void forget() {
+            isForgotten = true;
+            for (char[] text : texts) {
+                Arrays.fill(text, '\0');
+            }
+        }
+    }
+
+    /** Once the new file is encrypted, writing it needs no key any more. */
+    private static final class Writing {
+        private final Vault vault;
+        private boolean isEncoded;
+        private boolean isLocked;
+
+        Writing(Vault vault) {
+            this.vault = vault;
+        }
+
+        synchronized boolean isEncoded() {
+            return isEncoded;
+        }
+
+        synchronized void encoded() {
+            isEncoded = true;
+            forgetIfDone();
+        }
+
+        synchronized void lock() {
+            isLocked = true;
+            forgetIfDone();
+        }
+
+        private void forgetIfDone() {
+            if (isEncoded && isLocked) {
+                vault.forget();
+                Memory.wipe();
+            }
+        }
+    }
+
     /** {@code password} is overwritten. */
     void unlock(char[] password) {
         if (busy || isOpen() || path == null) {
@@ -317,11 +431,10 @@ final class Model {
         List<SealedDraft> waiting = List.copyOf(drafts);
         message = null;
         offersKeyFile = false;
+        Typed entered = hold(password);
         run(
                 () -> {
-                    // With the key file, and without: it may have been removed from the database
-                    // elsewhere, or not yet be needed by an older backup.
-                    List<byte[]> keys = new ArrayList<>();
+                    // Reading comes first: no key waits for a share.
                     byte[] second = null;
                     boolean isMissing = false;
                     try {
@@ -329,38 +442,129 @@ final class Model {
                     } catch (IOException | KdbxException e) {
                         isMissing = true;
                     }
-                    if (second != null) {
-                        keys.add(Vault.key(password.clone(), second));
-                    }
-                    keys.add(Vault.key(password, null));
+                    VaultFile source = new VaultFile(from, settings.backups());
+                    byte[] data = source.read();
+                    // With the key file, and without: it may have been removed from the database
+                    // elsewhere, or not yet be needed by an older backup.
+                    List<byte[]> keys = new ArrayList<>();
+                    Opened opened = null;
+                    byte[] right = {};
+                    boolean isDone = false;
                     try {
-                        Opened opened = open(from, keys, second != null, isBackup);
-                        byte[] right = opened.vault.key();
+                        if (second != null) {
+                            keys.add(Vault.key(entered.take(0), second));
+                        }
+                        keys.add(Vault.key(entered.take(0), null));
+                        opened = open(source, data, keys, second != null, isBackup);
+                        right = opened.vault.key();
                         unseal(waiting, List.of(right));
-                        Arrays.fill(right, (byte) 0);
+                        isDone = true;
                         return opened;
                     } catch (KdbxException e) {
                         // The password may be the former one, which still opens a draft.
                         unseal(waiting, keys);
-                        throw isMissing && isWrongKey(e) ? new KeyFileMissing() : e;
+                        if (!isWrongKey(e)) {
+                            throw e;
+                        }
+                        if (!isBackup && opensNewestCopy(source, data, keys)) {
+                            throw new Changed();
+                        }
+                        throw isMissing ? new KeyFileMissing() : e;
                     } finally {
                         keys.forEach(one -> Arrays.fill(one, (byte) 0));
+                        Arrays.fill(right, (byte) 0);
+                        if (second != null) {
+                            Arrays.fill(second, (byte) 0);
+                        }
+                        if (!isDone && opened != null) {
+                            opened.forget();
+                        }
                     }
                 },
                 (opened, error) -> {
                     if (error != null) {
+                        Memory.wipe(); // of the password there was a text
                         message = describe(error);
-                        offersKeyFile = isWrongKey(error) || error instanceof KeyFileMissing;
+                        offersKeyFile =
+                                isWrongKey(error)
+                                        || error instanceof KeyFileMissing
+                                        || error instanceof Changed;
                         view.refresh();
                         return;
                     }
                     show(opened);
+                    askAboutKeyFile();
                     view.refresh();
-                    if (!isBackup) {
-                        sayWeak();
-                        restoreDraft(true);
-                    }
+                    greet();
                 });
+    }
+
+    private Typed hold(char[]... texts) {
+        forgetTyped();
+        typed = new Typed(texts);
+        return typed;
+    }
+
+    private void forgetTyped() {
+        if (typed != null) {
+            typed.forget();
+            typed = null;
+        }
+    }
+
+    /**
+     * A single changed bit can look like another password, and only the copy can tell. Asked only
+     * if the file is not the one that was here last, so a slip of the finger costs no time.
+     */
+    private static boolean opensNewestCopy(VaultFile source, byte[] data, List<byte[]> keys) {
+        Path copy = source.newestCopy();
+        if (copy == null) {
+            return false;
+        }
+        byte[] last;
+        try {
+            last = Files.readAllBytes(copy);
+        } catch (IOException e) {
+            return false;
+        }
+        for (byte[] one : Arrays.equals(last, data) ? List.<byte[]>of() : keys) {
+            try {
+                Vault.open(last, one).forget();
+                return true;
+            } catch (KdbxException e) {
+                // the next one
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whoever controls the share can put a state from before the key file there, and new entries
+     * would then be protected by the password alone. Nothing is written until the user says that
+     * the key file was removed on purpose.
+     */
+    private void askAboutKeyFile() {
+        if (backup || usesKeyFile || settings.keyFile() == null) {
+            return;
+        }
+        isDoubtful = true;
+        notice = text("factor.notice");
+        int mine = attempt;
+        view.question(
+                text("factor.title"),
+                text("factor.text", settings.keyFile().getFileName()),
+                text("factor.yes"),
+                text("factor.no"),
+                () -> {
+                    if (mine == attempt) {
+                        settings.setKeyFile(null);
+                        isDoubtful = false;
+                        notice = null;
+                        view.refresh();
+                        greet();
+                    }
+                },
+                () -> {});
     }
 
     private static void unseal(List<SealedDraft> drafts, List<byte[]> keys) {
@@ -378,10 +582,18 @@ final class Model {
         private static final long serialVersionUID = 1L;
     }
 
-    private Opened open(Path from, List<byte[]> keys, boolean firstIsWithKeyFile, boolean isBackup)
-            throws IOException, KdbxException {
-        VaultFile source = new VaultFile(from, settings.backups());
-        byte[] data = source.read();
+    /** The password does not open the file, but still the last copy of it. */
+    private static final class Changed extends Exception {
+        private static final long serialVersionUID = 1L;
+    }
+
+    private static Opened open(
+            VaultFile source,
+            byte[] data,
+            List<byte[]> keys,
+            boolean firstIsWithKeyFile,
+            boolean isBackup)
+            throws KdbxException {
         KdbxException first = null;
         for (byte[] one : keys) {
             Vault opened = null;
@@ -393,6 +605,7 @@ final class Model {
                 if (!isBackup) {
                     try {
                         // So that the last known state is at hand if an older file takes its place.
+                        source.describe(opened.id(), opened.lastChange());
                         source.keep(data, Instant.now());
                     } catch (IOException e) {
                         // Saving says so: without a copy nothing is written.
@@ -426,6 +639,9 @@ final class Model {
         if (error instanceof KeyFileMissing) {
             return text("keyfile.missing", settings.keyFile().getFileName());
         }
+        if (error instanceof Changed) {
+            return text("error.changed");
+        }
         if (!(error instanceof KdbxException known)) {
             return text("error.read");
         }
@@ -447,13 +663,17 @@ final class Model {
         // Said until the user has confirmed it, also if the app was locked or closed before.
         if (!backup && !saysOlder && file.hasComeBack()) {
             VaultFile warned = file;
+            int mine = attempt;
             saysOlder = true;
             view.info(
                     text("older.title"),
-                    text("older.text"),
+                    text(warned.isCertainlyOlder() ? "older.text" : "older.maybe"),
                     () -> {
                         warned.acknowledge();
                         saysOlder = false;
+                        if (mine == attempt) {
+                            greet();
+                        }
                     });
         }
     }
@@ -467,7 +687,18 @@ final class Model {
         Memory.wipe(); // reading and writing leave a lot behind
     }
 
+    /** Nothing may be changed before it is clear that this is the right file. */
+    private void greet() {
+        if (isOpen() && !backup && !isDoubtful && !saysOlder) {
+            sayWeak();
+            restoreDraft(true);
+        }
+    }
+
     private void sayWeak() {
+        if (vault.isUnproven()) {
+            view.info(text("unproven.title"), text("unproven.text"), () -> {});
+        }
         boolean isWeak;
         try {
             isWeak = vault.isWeak();
@@ -475,7 +706,30 @@ final class Model {
             return;
         }
         if (isWeak && !settings.toldWeak()) {
-            view.info(text("weak.title"), text("weak.text"), settings::setToldWeak);
+            String text = text("weak.text");
+            view.question(
+                    text("weak.title"),
+                    vault.isOldFormat() ? text + "\n\n" + text("weak.old") : text,
+                    text("weak.yes"),
+                    text("weak.no"),
+                    () -> {
+                        settings.setToldWeak();
+                        modernise();
+                    },
+                    settings::setToldWeak);
+        }
+    }
+
+    private void modernise() {
+        if (canEdit()) {
+            save(
+                    changed -> {
+                        changed.modernise();
+                        return false;
+                    },
+                    () -> view.info(text("weak.done"), "", () -> {}),
+                    null,
+                    null);
         }
     }
 
@@ -488,31 +742,51 @@ final class Model {
             worker = makeWorker(); // the last one may be waiting for a share
             if (isOpen()) {
                 last.shutdown(); // what is being written is written to the end
+                if (writing != null) {
+                    unfinished = last;
+                    unfinishedSince = busySince;
+                }
             } else {
                 last.shutdownNow();
             }
         }
-        sealDrafts();
-        view.closeDialogs();
-        draftKey = null;
-        if (vault != null) {
-            vault.forget();
-            Memory.wipe();
+        boolean leavesTraces = vault != null || busy || holdsFoundDraft();
+        try {
+            try {
+                sealDrafts();
+            } finally {
+                view.closeDialogs();
+            }
+        } finally { // whatever goes wrong before: after this nothing can be read any more
+            if (vault != null) {
+                vault.forget();
+            }
+            if (writing != null) {
+                writing.lock();
+                writing = null;
+            }
+            forgetTyped();
+            draftKey = null;
+            vault = null;
+            file = null;
+            entries = List.of();
+            selected = null;
+            notice = null;
+            message = null;
+            offersKeyFile = false;
+            saysOlder = false;
+            isDoubtful = false;
+            busy = false;
+            if (leavesTraces) {
+                Memory.wipe();
+            }
         }
-        vault = null;
-        file = null;
-        entries = List.of();
-        selected = null;
-        notice = null;
-        message = null;
-        offersKeyFile = false;
-        saysOlder = false;
-        busy = false;
         view.refresh();
     }
 
     private void sealDrafts() {
         if (draftKey == null) {
+            drafts.forEach(SealedDraft::close); // they take the password again
             return;
         }
         // Those whose former password was entered take the present one from now on.
@@ -530,7 +804,7 @@ final class Model {
 
     /** Goes on with what was being edited when the app locked. */
     private void restoreDraft(boolean saysWhichWait) {
-        while (isOpen() && !busy && view.editing() == null) {
+        while (isOpen() && !busy && !isDoubtful && view.editing() == null) {
             SealedDraft ready = null;
             for (SealedDraft draft : drafts) {
                 if (ready == null && draft.open() != null) {
@@ -560,6 +834,12 @@ final class Model {
 
     /** Runs {@code task} beside the JavaFX thread, and {@code done} on it, unless locked. */
     private <T> void run(Callable<T> task, BiConsumer<T, Exception> done) {
+        run(task, done, error -> {});
+    }
+
+    /** @param late runs instead of {@code done} if it was locked in the meantime */
+    private <T> void run(
+            Callable<T> task, BiConsumer<T, Exception> done, Consumer<Exception> late) {
         stopChecking();
         busy = true;
         busySince = System.nanoTime();
@@ -572,7 +852,8 @@ final class Model {
                     try {
                         result = task.call();
                     } catch (CancellationException e) {
-                        return;
+                        Memory.wipe();
+                        error = e; // only after a locking, so nobody waits for it
                     } catch (Exception e) {
                         error = e;
                     } catch (OutOfMemoryError | StackOverflowError e) {
@@ -584,9 +865,11 @@ final class Model {
                             () -> {
                                 if (mine == attempt) {
                                     busy = false;
+                                    forgetTyped();
                                     done.accept(value, problem);
                                 } else {
                                     drop(value);
+                                    late.accept(problem);
                                 }
                             });
                 });
@@ -605,9 +888,11 @@ final class Model {
 
     private Opened openAgain(Path from, Vault now, boolean withKeyFile)
             throws IOException, KdbxException {
-        byte[] known = now.key();
+        VaultFile source = new VaultFile(from, settings.backups());
+        byte[] data = source.read();
+        byte[] known = now.key(); // only now: the share may have taken its time
         try {
-            return open(from, List.of(known), withKeyFile, false);
+            return open(source, data, List.of(known), withKeyFile, false);
         } finally {
             Arrays.fill(known, (byte) 0);
         }
@@ -615,7 +900,8 @@ final class Model {
 
     /** Takes over what another program or device has written, e.g. in a synchronised folder. */
     void checkFile() {
-        if (!canEdit() || check != null) {
+        // Not before the last answer, or one older state after the other could come in.
+        if (!canEdit() || check != null || saysOlder) {
             return;
         }
         VaultFile known = file;
@@ -767,16 +1053,21 @@ final class Model {
     /**
      * @param refused what to do with the reason if it is the user who has to change something; or
      *     null
-     * @param undo if the file certainly has not been changed; or null
+     * @param undo if the file has not been changed; gets whether that is certain. Or null
      */
-    private void save(Change change, Runnable done, Consumer<String> refused, Runnable undo) {
+    private void save(Change change, Runnable done, Consumer<String> refused, Consumer<Boolean> undo) {
         if (busy) {
             return;
         }
         Vault changed = vault.copy(); // now: locking overwrites the key of this one
         VaultFile target = file;
+        Path place = path;
+        boolean isNewKey = refused != null;
+        Writing mine = new Writing(changed);
+        writing = mine;
         run(
                 () -> {
+                    boolean mayBeWritten = false;
                     try {
                         SealedDraft.Key newDraftKey = null;
                         if (change.apply(changed)) {
@@ -785,20 +1076,27 @@ final class Model {
                             Arrays.fill(newKey, (byte) 0);
                         }
                         List<Entry> found = changed.entries();
-                        target.write(changed.encoded(), Instant.now());
+                        target.describe(changed.id(), changed.lastChange());
+                        byte[] data = changed.encoded();
+                        mine.encoded();
+                        mayBeWritten = true;
+                        target.write(data, Instant.now());
                         return new Saved(changed, found, newDraftKey);
                     } catch (Exception | OutOfMemoryError | StackOverflowError e) {
                         changed.forget();
-                        boolean isUncertain =
-                                e instanceof Problem known
-                                        && known.kind() == Problem.Kind.UNCERTAIN;
-                        if (undo != null && !isUncertain) {
-                            undo.run();
+                        boolean isUnchanged =
+                                !mayBeWritten
+                                        || e instanceof Problem known
+                                                && known.kind() != Problem.Kind.UNCERTAIN;
+                        if (undo != null && isUnchanged) {
+                            undo.accept(
+                                    !(e instanceof Problem known && known.wasAttempted()));
                         }
                         throw e;
                     }
                 },
                 (saved, error) -> {
+                    writing = null;
                     if (error == null) {
                         notice = null;
                         if (saved.newDraftKey != null) {
@@ -811,7 +1109,31 @@ final class Model {
                     }
                     view.refresh();
                     notSaved(error, refused);
-                });
+                },
+                error -> savedLate(error, place, isNewKey));
+    }
+
+    /** It was locked while this was being written; what came of it must not stay unsaid. */
+    private void savedLate(Exception error, Path place, boolean isNewKey) {
+        boolean isUncertain =
+                error instanceof Problem known && known.kind() == Problem.Kind.UNCERTAIN;
+        String said;
+        if (error == null) {
+            if (!isNewKey) {
+                return;
+            }
+            said = text("late.newKey");
+        } else if (isUncertain) {
+            said = text(isNewKey ? "save.uncertainKey" : "save.uncertain");
+        } else {
+            said = text(isNewKey ? "late.sameKey" : "late.notSaved");
+        }
+        if (isOpen() || busy || !place.equals(path)) {
+            view.info(place.getFileName().toString(), said, () -> {});
+        } else {
+            message = said;
+            view.refresh();
+        }
     }
 
     private void notSaved(Exception error, Consumer<String> refused) {
@@ -930,6 +1252,7 @@ final class Model {
         }
     }
 
+    /** {@code password} is overwritten. */
     private static void require(char[] password, byte[] keyFile, Vault vault) throws Refused {
         byte[] made = Vault.key(password, keyFile);
         boolean isRight = vault.isKey(made);
@@ -942,11 +1265,15 @@ final class Model {
     /** @param refused gets what is wrong */
     void changePassword(char[] current, char[] fresh, Consumer<String> refused) {
         Path keyFile = usesKeyFile ? settings.keyFile() : null;
+        if (busy) {
+            return;
+        }
+        Typed entered = hold(current, fresh);
         save(
                 changed -> {
                     byte[] second = readSecond(keyFile);
-                    require(current, second, changed);
-                    byte[] made = Vault.key(fresh, second);
+                    require(entered.take(0), second, changed);
+                    byte[] made = Vault.key(entered.take(1), second);
                     if (changed.isKey(made)) {
                         throw new Refused(text("key.same"));
                     }
@@ -968,9 +1295,14 @@ final class Model {
         Path database = path;
         Path former = settings.keyFile();
         boolean[] isMade = {false};
+        if (busy) {
+            return;
+        }
+        Typed entered = hold(password);
+        boolean isMaybeNear = Nearness.isMaybeNear(target, database);
         save(
                 changed -> {
-                    require(password.clone(), null, changed);
+                    require(entered.take(0), null, changed);
                     byte[] made = KeyFile.make();
                     byte[] second;
                     try {
@@ -994,8 +1326,10 @@ final class Model {
                         throw new Refused(text("keyfile.failed"));
                     }
                     // Before the change, so that the app finds it whatever happens next.
-                    settings.setKeyFile(target);
-                    byte[] both = Vault.key(password, second);
+                    settings.setKeyFile(target, database);
+                    byte[] both = Vault.key(entered.take(0), second);
+                    Arrays.fill(made, (byte) 0);
+                    Arrays.fill(second, (byte) 0);
                     changed.changeKey(both, Instant.now());
                     Arrays.fill(both, (byte) 0);
                     return true;
@@ -1003,13 +1337,19 @@ final class Model {
                 () -> {
                     usesKeyFile = true;
                     view.closeDialogs();
-                    view.info(text("keyfile.added.title"), text("keyfile.added.text"), () -> {});
+                    String text = text("keyfile.added.text");
+                    view.info(
+                            text("keyfile.added.title"),
+                            isMaybeNear ? text + "\n\n" + text("keyfile.maybeNear.text") : text,
+                            () -> {});
                 },
                 refused,
-                () -> {
-                    // No database needs it, and it would be in the way of the next attempt.
+                isCertain -> {
                     if (isMade[0]) {
-                        settings.setKeyFile(former);
+                        settings.setKeyFile(former, database);
+                    }
+                    // No database needs it, and it would be in the way of the next attempt.
+                    if (isMade[0] && isCertain) {
                         try {
                             Files.deleteIfExists(target);
                         } catch (IOException e) {
@@ -1033,16 +1373,53 @@ final class Model {
                     PosixFilePermissions.asFileAttribute(
                             PosixFilePermissions.fromString("rw-------")));
         } catch (UnsupportedOperationException e) {
-            return Files.newByteChannel(place, options); // Windows: the folder's apply
+            // Windows
         }
+        try {
+            return Files.newByteChannel(place, options, onlyForTheUser());
+        } catch (FileAlreadyExistsException e) {
+            throw e;
+        } catch (UnsupportedOperationException | IOException e) {
+            return Files.newByteChannel(place, options); // a stick without them
+        }
+    }
+
+    private static FileAttribute<List<AclEntry>> onlyForTheUser() throws IOException {
+        UserPrincipal user =
+                FileSystems.getDefault()
+                        .getUserPrincipalLookupService()
+                        .lookupPrincipalByName(System.getProperty("user.name"));
+        List<AclEntry> all =
+                List.of(
+                        AclEntry.newBuilder()
+                                .setType(AclEntryType.ALLOW)
+                                .setPrincipal(user)
+                                .setPermissions(EnumSet.allOf(AclEntryPermission.class))
+                                .build());
+        return new FileAttribute<>() {
+            @Override
+            public String name() {
+                return "acl:acl";
+            }
+
+            @Override
+            public List<AclEntry> value() {
+                return all;
+            }
+        };
     }
 
     void removeKeyFile(char[] password, Consumer<String> refused) {
         Path keyFile = settings.keyFile();
+        if (busy) {
+            return;
+        }
+        Typed entered = hold(password);
         save(
                 changed -> {
-                    require(password.clone(), readSecond(keyFile), changed);
-                    byte[] made = Vault.key(password, null);
+                    byte[] second = readSecond(keyFile); // first: no password waits for a share
+                    require(entered.take(0), second, changed);
+                    byte[] made = Vault.key(entered.take(0), null);
                     changed.changeKey(made, Instant.now());
                     Arrays.fill(made, (byte) 0);
                     return true;

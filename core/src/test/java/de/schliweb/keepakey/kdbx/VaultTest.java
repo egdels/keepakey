@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.stream.Collectors;
@@ -304,6 +305,201 @@ public class VaultTest {
             vault.changeKey(key("völlig neues Passwort"), NOW);
             assertFalse(name, vault.isWeak());
         }
+    }
+
+    private static KdbxFile.Variants argon2(boolean id, long mebibytes, long passes) {
+        KdbxFile.Variants kdf = new KdbxFile.Variants();
+        String name = id ? "9e298b1956db4773b23dfc3ec6f0a1e6" : "ef636ddf8c29444b91f7a9a403e30a0c";
+        kdf.add(0x42, "$UUID", Bytes.fromHex(name));
+        kdf.add(0x05, "M", Bytes.le64(mebibytes << 20));
+        kdf.add(0x05, "I", Bytes.le64(passes));
+        return kdf;
+    }
+
+    /** A new password must not make the guessing easier than it was. */
+    @Test
+    public void strongSettingsNeverBecomeWeaker() {
+        long[][] all = { // memory and passes before, and after
+            {2048, 1, 2048, 1},
+            {1024, 2, 1024, 2},
+            {512, 1, 512, 1},
+            {64, 3, 64, 3},
+            {64, 2, 64, 3},
+            {16, 1, 64, 3},
+            {16, 10, 64, 3},
+            {16, 100, 64, 25},
+            {1, 500, 64, 8},
+            {1, 9000, 64, 141},
+            {128, 1, 128, 3},
+        };
+        for (long[] one : all) {
+            for (boolean id : new boolean[] {true, false}) {
+                KdbxFile.Variants kdf = KdbxFile.modern(argon2(id, one[0], one[1]));
+                assertArrayEquals(argon2(true, 0, 0).need("$UUID"), kdf.need("$UUID"));
+                assertArrayEquals(Arrays.toString(one), Bytes.le64(one[2] << 20), kdf.need("M"));
+                assertArrayEquals(Arrays.toString(one), Bytes.le64(one[3]), kdf.need("I"));
+                assertTrue(KdbxFile.isStrong(kdf));
+            }
+        }
+    }
+
+    /** Nothing a database with the right password holds may keep the app busy for good. */
+    @Test(timeout = 60_000)
+    public void hostileContentIsDealtWithQuickly() throws Exception {
+        Vault twins =
+                odd(
+                        "kdbx4_argon2d",
+                        file -> {
+                            Node group = all(file.root, "Group").get(1);
+                            for (int i = 0; i < 50_000; i++) {
+                                group.children.add(new Node("Entry", "", new Node("UUID", "AA==")));
+                            }
+                        });
+        assertEquals(50_004, twins.entries().stream().map(Entry::id).distinct().count());
+
+        Vault date =
+                odd(
+                        "kdbx4_argon2d",
+                        file ->
+                                all(file.root, "LastModificationTime")
+                                        .forEach(node -> node.text = "1-" + "T".repeat(400_000)));
+        assertEquals(4, date.entries().size());
+
+        Vault links =
+                odd(
+                        "kdbx4_argon2d",
+                        file -> {
+                            Node entry = all(file.root, "Entry").get(0);
+                            String id = Bytes.hex(new byte[16]);
+                            entry.set("UUID", "AAAAAAAAAAAAAAAAAAAAAA==");
+                            String link = "{REF:N@I:" + id + "}";
+                            for (Node field : entry.children) {
+                                if (field.text("Key").equals("Notes")) {
+                                    field.set("Value", link.repeat(20_000));
+                                }
+                            }
+                        });
+        long length = links.entries().stream().mapToLong(entry -> entry.notes().length()).max().getAsLong();
+        assertTrue("" + length, length < 10_000_000);
+    }
+
+    @Test
+    public void tooDeepIsDamaged() {
+        String xml = "<KeePassFile>" + "<Group>".repeat(50_000) + "</Group>".repeat(50_000)
+                + "</KeePassFile>";
+        byte[] bytes = xml.getBytes(StandardCharsets.UTF_8);
+        assertEquals(
+                Reason.DAMAGED,
+                assertThrows(KdbxException.class, () -> Node.parse(bytes, 0, null, SHIELD)).reason());
+    }
+
+    /** What an editor cannot show must not be gone after a change of something else. */
+    @Test
+    public void strangeFieldsSurviveAChange() throws Exception {
+        Vault vault =
+                odd(
+                        "kdbx4_argon2d",
+                        file -> {
+                            Node entry = all(file.root, "Entry").get(0);
+                            for (String name : List.of("Title", "", "")) {
+                                entry.children.add(
+                                        new Node(
+                                                "String",
+                                                "",
+                                                new Node("Key", name),
+                                                new Node("Value", "übrig " + name)));
+                            }
+                        });
+        for (Entry entry : vault.entries()) {
+            Node before = find(root(vault), entry.id());
+            List<String> fields = fields(before);
+            Draft draft = vault.draft(entry.id());
+            // As an editor gives it back that leaves out what has no name.
+            List<Extra> named = new ArrayList<>(draft.extras());
+            named.removeIf(extra -> extra.name().isEmpty());
+            vault.update(entry.id(), with(draft, "neu", "neu", named), NOW);
+            for (String still : fields(find(root(vault), entry.id()))) {
+                fields.remove(still);
+            }
+            assertEquals(List.of(), fields);
+        }
+    }
+
+    private static List<String> fields(Node entry) {
+        return all(entry, "String").stream()
+                .filter(node -> entry.children.contains(node))
+                .map(node -> node.text("Key"))
+                .collect(Collectors.toCollection(ArrayList::new));
+    }
+
+    /** In KDBX 3.1 only a hash inside shows a change of the header. */
+    @Test
+    public void aMissingHeaderHashIsToldAndAdded() throws Exception {
+        for (String name : List.of("kdbx3_gzip", "kdbx3_plain")) {
+            KdbxFile file = KdbxFile.read(data(name), key(PASSWORD), SHIELD);
+            assertFalse(file.isUnproven());
+            file.root.child("Meta").children.removeIf(node -> node.name.equals("HeaderHash"));
+            assertTrue(file.isUnproven());
+            byte[] written = file.encoded(key(PASSWORD));
+            assertFalse(KdbxFile.read(written, key(PASSWORD), SHIELD).isUnproven());
+        }
+        assertFalse(vault("kdbx4_argon2d").isUnproven());
+    }
+
+    @Test
+    public void everyStateHasTheSameId() throws Exception {
+        Vault vault = vault("kdbx4_argon2d");
+        String id = vault.id();
+        assertFalse(id.isEmpty());
+        vault.trash(entry(vault, "Äpfel").id(), NOW);
+        assertEquals(id, again(vault).id());
+    }
+
+    @Test
+    public void misleadingSignsAreShown() {
+        assertEquals("a\uFFFDb\uFFFDc", Entry.oneLine("a\u202Eb\nc"));
+        assertEquals("Ähre 👩‍💻", Entry.oneLine("Ähre 👩‍💻"));
+    }
+
+    /** Whatever is changed in a file, there is an answer and no other exception. */
+    @Test
+    public void brokenContentNeverEndsTheApp() throws Exception {
+        Random random = new Random(1);
+        byte[] key = key(PASSWORD);
+        for (String name : List.of("kdbx4_argon2d", "kdbx3_gzip")) {
+            for (int round = 0; round < 60; round++) {
+                KdbxFile file = KdbxFile.read(data(name), key, SHIELD);
+                List<Node> nodes = new ArrayList<>();
+                collect(file.root, nodes);
+                for (int i = 0; i < 5; i++) {
+                    Node node = nodes.get(random.nextInt(nodes.size()));
+                    switch (random.nextInt(4)) {
+                        case 0 -> node.children.clear();
+                        case 1 -> node.text = "\uFFFD-T+".repeat(random.nextInt(9));
+                        case 2 -> node.attributes.put("Protected", "True");
+                        default -> node.children.addAll(node.copy().children);
+                    }
+                }
+                try {
+                    Vault vault = Vault.open(file.encoded(key), key);
+                    for (Entry entry : vault.entries()) {
+                        Draft draft = vault.draft(entry.id());
+                        vault.update(entry.id(), with(draft, "x", "y", draft.extras()), NOW);
+                    }
+                    vault.lastChange();
+                    vault.encoded();
+                    vault.changeKey(key, NOW);
+                    vault.encoded();
+                } catch (KdbxException e) {
+                    // an answer as well
+                }
+            }
+        }
+    }
+
+    private static void collect(Node node, List<Node> all) {
+        all.add(node);
+        node.children.forEach(child -> collect(child, all));
     }
 
     /** A hostile file could otherwise keep the computer busy for days. */

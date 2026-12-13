@@ -4,10 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.hardware.biometrics.BiometricManager;
 import android.os.Build;
-import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
-import android.security.keystore.KeyProperties;
-import android.security.keystore.StrongBoxUnavailableException;
 import android.util.Base64;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
@@ -15,7 +12,6 @@ import java.security.KeyStore;
 import java.security.UnrecoverableKeyException;
 import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
-import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
@@ -26,10 +22,11 @@ import javax.crypto.spec.GCMParameterSpec;
  * this app. Enrolling another finger or face destroys it.
  */
 final class QuickUnlock {
-    private static final String STORE = "AndroidKeyStore";
     private static final String ALIAS = "quick-unlock";
     private static final String DATA = "quick_data";
     private static final String IV = "quick_iv";
+    private static final String KEY_FILE = "quick_key_file";
+    private static final String STALE = "quick_stale";
 
     /** There is no key any more. */
     private static final class Gone extends GeneralSecurityException {
@@ -38,6 +35,7 @@ final class QuickUnlock {
 
     private final Context context;
     private final SharedPreferences settings;
+    private boolean isSoftware;
 
     QuickUnlock(Context context, SharedPreferences settings) {
         this.context = context;
@@ -61,39 +59,39 @@ final class QuickUnlock {
     /** A cipher for {@link #store}, with a new key; to be released by the biometric check. */
     Cipher cipherToStore() throws GeneralSecurityException, IOException {
         forget();
-        SecretKey key;
-        try {
-            key = createKey(true);
-        } catch (StrongBoxUnavailableException e) {
-            key = createKey(false); // then in the processor's secure area
-        }
+        SecretKey key = Hardware.createKey(ALIAS, true);
+        isSoftware = Hardware.isMissingFor(key);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key);
         return cipher;
     }
 
-    private static SecretKey createKey(boolean strongBox) throws GeneralSecurityException {
-        KeyGenParameterSpec.Builder spec =
-                new KeyGenParameterSpec.Builder(
-                                ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                        .setKeySize(256)
-                        .setUserAuthenticationRequired(true)
-                        .setInvalidatedByBiometricEnrollment(true)
-                        .setIsStrongBoxBacked(strongBox);
-        if (Build.VERSION.SDK_INT >= 30) {
-            spec.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG);
-        }
-        KeyGenerator generator =
-                KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, STORE);
-        generator.init(spec.build());
-        return generator.generateKey();
+    /** Whether the device has no security hardware for the key just made. */
+    boolean isSoftware() {
+        return isSoftware;
     }
 
-    void store(Cipher released, byte[] databaseKey) throws GeneralSecurityException {
+    /** Whether the key file is part of the saved key. */
+    boolean includesKeyFile() {
+        return settings.getBoolean(KEY_FILE, false);
+    }
+
+    /** Whether the saved key no longer opens the file, and is to be replaced. */
+    boolean isStale() {
+        return settings.getBoolean(STALE, false);
+    }
+
+    /** The key itself stays until a new one has proved right: the file may only be damaged. */
+    void setStale() {
+        settings.edit().putBoolean(STALE, true).apply();
+    }
+
+    void store(Cipher released, byte[] databaseKey, boolean includesKeyFile)
+            throws GeneralSecurityException {
         byte[] data = released.doFinal(databaseKey);
         settings.edit()
+                .putBoolean(KEY_FILE, includesKeyFile)
+                .remove(STALE)
                 .putString(DATA, Base64.encodeToString(data, Base64.NO_WRAP))
                 .putString(IV, Base64.encodeToString(released.getIV(), Base64.NO_WRAP))
                 .apply();
@@ -104,7 +102,7 @@ final class QuickUnlock {
      * or faces of the device have changed since.
      */
     Cipher cipherToLoad() throws GeneralSecurityException, IOException {
-        KeyStore store = KeyStore.getInstance(STORE);
+        KeyStore store = KeyStore.getInstance(Hardware.STORE);
         store.load(null);
         SecretKey key = (SecretKey) store.getKey(ALIAS, null);
         if (key == null) {
@@ -135,9 +133,9 @@ final class QuickUnlock {
     }
 
     void forget() {
-        settings.edit().remove(DATA).remove(IV).apply();
+        settings.edit().remove(DATA).remove(IV).remove(KEY_FILE).remove(STALE).apply();
         try {
-            KeyStore store = KeyStore.getInstance(STORE);
+            KeyStore store = KeyStore.getInstance(Hardware.STORE);
             store.load(null);
             store.deleteEntry(ALIAS);
         } catch (GeneralSecurityException | IOException e) {

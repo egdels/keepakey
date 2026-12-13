@@ -32,7 +32,11 @@ final class Settings {
         String os = System.getProperty("os.name").toLowerCase(Locale.ROOT);
         Path home = Path.of(System.getProperty("user.home"));
         if (os.contains("win")) {
-            return variable("LOCALAPPDATA", home.resolve("AppData/Local")).resolve("KeepAKey");
+            // Not just "KeepAKey": an installation for one user goes there, and whatever lies in
+            // its folder is deleted with every update.
+            return variable("LOCALAPPDATA", home.resolve("AppData/Local"))
+                    .resolve("Schliweb")
+                    .resolve("KeepAKey");
         }
         if (os.contains("mac")) {
             return home.resolve("Library/Application Support/KeepAKey");
@@ -76,6 +80,13 @@ final class Settings {
         set(KEY_FILE, file);
     }
 
+    /** Unless another database has been chosen in the meantime. */
+    synchronized void setKeyFile(Path file, Path database) {
+        if (database.equals(file())) {
+            setKeyFile(file);
+        }
+    }
+
     /** Whether it was already said that the file's key derivation is an old one. */
     boolean toldWeak() {
         return path(WEAK) != null;
@@ -102,6 +113,7 @@ final class Settings {
         }
         try {
             VaultFile.makePrivateFolder(folder);
+            VaultFile.removeLeftOvers(folder, "settings");
             Path fresh = Files.createTempFile(folder, "settings", ".tmp");
             try (OutputStream out = Files.newOutputStream(fresh)) {
                 values.store(out, null);

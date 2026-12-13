@@ -128,6 +128,9 @@ final class Node {
     private static final String LEXICAL_HANDLER =
             "http://xml.org/sax/properties/lexical-handler";
 
+    /** Groups lie in each other, but nobody has that many; deeper ones could end an app. */
+    private static final int MAX_DEPTH = 200;
+
     private static final List<String> NO_LIMITS =
             List.of("maxGeneralEntitySizeLimit", "totalEntitySizeLimit");
 
@@ -188,7 +191,12 @@ final class Node {
         }
 
         @Override
-        public void startElement(String uri, String localName, String name, Attributes attributes) {
+        public void startElement(String uri, String localName, String name, Attributes attributes)
+                throws SAXException {
+            Bytes.checkCancelled();
+            if (open.size() > MAX_DEPTH) {
+                throw new SAXException("too deep");
+            }
             Node node = new Node(name);
             for (int i = 0; i < attributes.getLength(); i++) {
                 node.attributes.put(attributes.getQName(i), attributes.getValue(i));

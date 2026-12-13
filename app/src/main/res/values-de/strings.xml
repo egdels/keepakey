@@ -19,7 +19,7 @@
     <string name="show">Anzeigen</string>
     <string name="hide">Verbergen</string>
     <string name="copy">Kopieren</string>
-    <string name="copied">Kopiert. Die Zwischenablage wird innerhalb einer Minute geleert, egal was dann darin steht.</string>
+    <string name="copied">Kopiert. Die Zwischenablage wird in der Regel innerhalb einer Minute geleert, egal was dann darin steht.</string>
     <string name="error_password">Das Passwort passt nicht, oder die richtige Schlüsseldatei fehlt.</string>
     <string name="error_not_kdbx">Das ist keine .kdbx-Datei.</string>
     <string name="error_unsupported">Diese Datei nutzt eine Verschlüsselung, die die App nicht kennt oder die zu lange dauert. Das Programm, mit dem sie erstellt wurde, kann das in den Datenbank-Einstellungen ändern.</string>
@@ -39,11 +39,25 @@
     <string name="hidden">Verborgen</string>
     <string name="previous_password">Früheres Passwort</string>
     <string name="last_change">Letzte Änderung: %1$s</string>
-    <string name="old_copy">Die Datei ist gerade nicht lesbar. Hier sind die Einträge, wie sie zuletzt geöffnet wurden. Letzte Änderung: %1$s</string>
+    <string name="old_copy">Die Datei ist gerade nicht lesbar. Hier sind die Einträge, wie sie zuletzt geöffnet wurden.</string>
     <string name="error_password_or_damaged">Das Passwort passt nicht, die richtige Schlüsseldatei fehlt, oder die Datei ist unvollständig.</string>
     <string name="quick_error">Das hat gerade nicht geklappt. Bitte gib das Passwort ein.</string>
     <string name="key_file">Schlüsseldatei wählen</string>
     <string name="other_key_file">Andere Schlüsseldatei wählen</string>
     <string name="key_file_set">Die App hat sich die Schlüsseldatei gemerkt. Gib jetzt das Passwort ein. Wenn das klappt, lösche die Datei vom Telefon.</string>
     <string name="error_key_file">Diese Schlüsseldatei lässt sich nicht verwenden.</string>
+    <string name="older">Die Datei ist ein älterer Stand, als hier schon geöffnet war. Vielleicht hat ihn eine Synchronisierung zurückgebracht.</string>
+    <string name="key_file_lost">Die Datei öffnet sich ohne die Schlüsseldatei, die sie bisher brauchte. Hast du sie nicht selbst entfernt? Dann ist das eine ältere oder fremde Fassung.</string>
+    <string name="changed">Die Datei wurde verändert oder hat inzwischen ein anderes Passwort oder eine andere Schlüsseldatei. Hier sind die Einträge, wie sie zuletzt geöffnet wurden. Um die Datei selbst zu öffnen, sperre die App und gib das neue Passwort ein, oder wähle hier die neue Schlüsseldatei.</string>
+    <string name="shown_last">Du siehst deshalb die Einträge, wie sie zuletzt geöffnet wurden. Letzte Änderung: %1$s</string>
+    <string name="accept">Trotzdem die Datei verwenden</string>
+    <string name="accept_no_key_file">Ich habe die Schlüsseldatei selbst entfernt</string>
+    <string name="weak">Diese Datei ist nach einem älteren Verfahren geschützt. KeepAKey für Windows und Linux kann sie umstellen.</string>
+    <string name="forget">Alles von diesem Gerät entfernen</string>
+    <string name="forget_title">Alles entfernen?</string>
+    <string name="forget_text">Die App vergisst, welche Datei sie öffnet, außerdem die Schlüsseldatei, das Entsperren mit Fingerabdruck und ihre Kopie der Einträge. Die Datei selbst bleibt. Brauchst du die Schlüsseldatei, dann sieh vorher nach, dass du sie noch woanders hast.</string>
+    <string name="no_screen_lock">Dieses Gerät hat keine Displaysperre. Wer es in der Hand hat, kommt an mehr heran, als er sollte. Richte in den Einstellungen des Geräts eine ein.</string>
+    <string name="version">Version %1$s\ngithub.com/egdels/keepakey/releases</string>
+    <string name="key_file_set_software">Die App hat sich die Schlüsseldatei gemerkt. Dieses Gerät hat keinen Sicherheitschip, sie ist hier also schwächer geschützt. Gib jetzt das Passwort ein. Wenn das klappt, lösche die Datei vom Telefon.</string>
+    <string name="quick_software">Dieses Gerät hat keinen Sicherheitschip. Das Entsperren mit Fingerabdruck oder Gesicht ist hier weniger sicher.</string>
 </resources>

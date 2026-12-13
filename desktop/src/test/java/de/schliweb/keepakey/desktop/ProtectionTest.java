@@ -26,4 +26,40 @@ public class ProtectionTest {
         Assume.assumeFalse("needs systemd, which a build server may lack", isLinux);
         assertTrue(Sleep.watch(Runnable::run));
     }
+
+    /** Another program of the same user may not read the memory. */
+    @Test
+    public void otherProgramsMayNotLookIntoTheMemory() throws Exception {
+        Assume.assumeTrue(isWindows());
+        Protection.start();
+        String script =
+                "$s='[DllImport(\"kernel32\")]public static extern IntPtr OpenProcess(int a,bool b,int c);';"
+                    + "$k=Add-Type -MemberDefinition $s -Name K -Namespace N -PassThru;"
+                    + "foreach($a in 0x1000,0x10,0x8,0x40){[int]($k::OpenProcess($a,$false,"
+                    + ProcessHandle.current().pid()
+                    + ") -ne 0)}";
+        String encoded =
+                java.util.Base64.getEncoder()
+                        .encodeToString(
+                                script.getBytes(java.nio.charset.StandardCharsets.UTF_16LE));
+        Process process =
+                new ProcessBuilder("powershell", "-NoProfile", "-EncodedCommand", encoded)
+                        .redirectError(ProcessBuilder.Redirect.DISCARD)
+                        .start();
+        String answer = new String(process.getInputStream().readAllBytes()).replaceAll("\\s+", " ");
+        // Asking for little is allowed; reading, writing and copying handles is not.
+        // An administrator with the right to debug may do all of it, as on a build server.
+        Assume.assumeFalse("an administrator", answer.trim().equals("1 1 1 1"));
+        assertEquals("1 0 0 0", answer.trim());
+    }
+
+    @Test
+    public void windowsSaysWhetherTheScreenIsLocked() throws Throwable {
+        Assume.assumeTrue(isWindows());
+        Sleep.isScreenLockedOnWindows(); // throws if the system refuses
+    }
+
+    private static boolean isWindows() {
+        return System.getProperty("os.name").toLowerCase(Locale.ROOT).startsWith("win");
+    }
 }
