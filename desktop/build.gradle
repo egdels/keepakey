@@ -1,0 +1,87 @@
+plugins { id 'application' }
+
+group = 'de.schliweb'
+version = providers.gradleProperty('appVersion').get()
+java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-Xlint:all', '-Werror']
+}
+
+// JavaFX is the only thing from outside the JDK in the app. Every file that the build downloads
+// has to have the checksum in gradle/verification-metadata.xml. JUnit only runs the tests.
+def javafx = '25.0.5'
+def modules = ['base', 'graphics', 'controls']
+def platforms = ['mac-aarch64', 'mac', 'win', 'linux', 'linux-aarch64']
+def arm = System.getProperty('os.arch') in ['aarch64', 'arm64']
+def os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def isMac = os.contains('mac')
+def isWindows = os.contains('win')
+def host = isMac ? (arm ? 'mac-aarch64' : 'mac')
+        : isWindows ? 'win' : (arm ? 'linux-aarch64' : 'linux')
+
+configurations { allPlatforms }
+dependencies {
+    implementation project(':core')
+    modules.each { module ->
+        implementation "org.openjfx:javafx-$module:$javafx:$host@jar"
+        platforms.each { allPlatforms "org.openjfx:javafx-$module:$javafx:$it@jar" }
+    }
+    testImplementation 'junit:junit:4.13.2'
+}
+
+// For renewing the checksums after a new JavaFX version, for all systems at once:
+// see README.md, "Checksums"
+tasks.register('resolveAll') {
+    def files = configurations.allPlatforms
+    doLast { println "${files.files.size()} files" }
+}
+
+def onlyJavaFx = tasks.register('onlyJavaFx') {
+    description = 'Fails if anything but JavaFX and the core would get into the app.'
+    def names = configurations.runtimeClasspath.incoming.artifacts.resolvedArtifacts.map {
+        it.collect { artifact -> artifact.id.componentIdentifier.displayName }
+    }
+    doLast {
+        def others = names.get().findAll {
+            !it.startsWith('org.openjfx:javafx-') && it != "project ':core'"
+        }
+        if (others) {
+            throw new GradleException("Not allowed in the app: $others")
+        }
+    }
+}
+tasks.named('jar') { dependsOn onlyJavaFx }
+
+// Java's own door for debuggers is shut, nothing from the memory is written to disk if the app
+// crashes, and JavaFX does not keep the texts it has drawn.
+def jvmOptions = [
+    '-XX:+DisableAttachMechanism',
+    '-XX:-HeapDumpOnOutOfMemoryError',
+    '-XX:-CreateCoredumpOnCrash',
+    '-XX:+SuppressFatalErrorMessage',
+    '-XX:MaxRAMPercentage=50',
+    '-XX:+UseSerialGC',
+    '-Dprism.cacheLayoutSize=0',
+    '--enable-native-access=javafx.graphics,de.schliweb.keepakey.desktop',
+]
+application {
+    mainModule = 'de.schliweb.keepakey.desktop'
+    mainClass = 'de.schliweb.keepakey.desktop.Main'
+    applicationDefaultJvmArgs = jvmOptions
+}
+
+sourceSets.test.resources.srcDir '../core/src/test/resources'
+
+test {
+    include '**/*Test.class', '**/*Trial.class'
+    maxHeapSize = '2g'
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+    // -Ptrial=<folder> also walks through the app's window and puts pictures there.
+    if (project.hasProperty('trial')) {
+        systemProperty 'trial', project.property('trial')
+        outputs.upToDateWhen { false }
+    }
+}
+
+apply from: 'packaging/packaging.gradle'

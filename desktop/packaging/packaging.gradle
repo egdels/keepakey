@@ -1,0 +1,149 @@
+// Builds the app with its own small Java runtime, for the system the build runs on:
+// ./gradlew appImage        a folder (macOS: an .app) that runs where it is
+// ./gradlew installer       .dmg, .msi or .deb; .msi needs the WiX Toolset, .deb needs fakeroot
+import org.gradle.process.ExecOperations
+
+def os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+def isMac = os.contains('mac')
+def isWindows = os.contains('win')
+def exe = isWindows ? '.exe' : ''
+def jdk = javaToolchains.launcherFor(java.toolchain).map { it.metadata.installationPath.asFile }
+def work = layout.buildDirectory.dir('package')
+def javafxJars = configurations.runtimeClasspath.filter { it.name.startsWith('javafx-') }
+def coreJar = configurations.runtimeClasspath.filter { !it.name.startsWith('javafx-') }
+def libraries = ['.dll', '.so', '.dylib']
+
+// JavaFX for Windows brings files of Microsoft that Java has as well; two of a name cannot go into
+// one runtime. msvcp140_1.dll and msvcp140_2.dll are only in JavaFX and stay.
+def doubles = ['api-ms-win-*.dll', 'ucrtbase.dll', 'msvcp140.dll', 'vcruntime140.dll',
+               'vcruntime140_1.dll']
+
+// The Java this is built with becomes part of the app, with whatever holes it has. To be raised
+// with every version of the app.
+def oldestJava = Runtime.Version.parse('25.0.5')
+
+// JavaFX brings its system libraries inside the .jar and would unpack them into a folder in the
+// user's home at the first start. As .jmod files they become a fixed part of the runtime instead.
+def jmods = tasks.register('jmods') {
+    def execute = objects.newInstance(Executor)
+    def files = objects.newInstance(FileTool)
+    inputs.files(javafxJars)
+    def out = work.map { it.dir('jmods') }
+    outputs.dir(out)
+    doLast {
+        files.system.delete { it.delete(out) }
+        out.get().asFile.mkdirs()
+        javafxJars.files.each { jar ->
+            def name = (jar.name =~ /^javafx-([a-z]+)-/)[0][1]
+            def parts = new File(temporaryDir, name)
+            files.system.delete { it.delete(parts) }
+            files.system.copy {
+                it.from(files.archives.zipTree(jar)) { one ->
+                    one.include(libraries.collect { "*$it" })
+                    one.exclude(doubles)
+                    one.into('libs')
+                }
+                it.from(files.archives.zipTree(jar)) { one ->
+                    one.exclude(libraries.collect { "*$it" } + 'META-INF/**')
+                    one.into('classes')
+                }
+                it.into(parts)
+            }
+            def command = ["${jdk.get()}/bin/jmod$exe", 'create', '--class-path', "$parts/classes"]
+            if (new File(parts, 'libs').isDirectory()) {
+                command += ['--libs', "$parts/libs"]
+            }
+            execute.run(command + ["${out.get()}/javafx.${name}.jmod"])
+        }
+    }
+}
+
+abstract class Executor {
+    @Inject
+    abstract ExecOperations getOperations()
+
+    void run(List<String> command) {
+        operations.exec { it.commandLine(command) }
+    }
+}
+
+abstract class FileTool {
+    @Inject
+    abstract FileSystemOperations getSystem()
+
+    @Inject
+    abstract ArchiveOperations getArchives()
+}
+
+def runtime = tasks.register('runtime') {
+    def execute = objects.newInstance(Executor)
+    def files = objects.newInstance(FileTool)
+    def jar = tasks.named('jar').flatMap { it.archiveFile }
+    inputs.files(jmods, jar, coreJar)
+    def out = work.map { it.dir('runtime') }
+    outputs.dir(out)
+    def java = javaToolchains.launcherFor(project.java.toolchain)
+            .map { it.metadata.javaRuntimeVersion }
+    inputs.property('java', java)
+    doLast {
+        def found = Runtime.Version.parse(java.get().replaceFirst(/-LTS$/, ''))
+        if (found < oldestJava) {
+            throw new GradleException("The app would get Java $found, which is out of date. "
+                    + "Install JDK $oldestJava or newer and set JAVA_HOME to it.")
+        }
+        files.system.delete { it.delete(out) }
+        execute.run([
+            "${jdk.get()}/bin/jlink$exe".toString(),
+            '--module-path',
+            [jmods.get().outputs.files.singleFile, jar.get().asFile, coreJar.singleFile].join(File.pathSeparator),
+            '--add-modules', 'de.schliweb.keepakey.desktop',
+            '--include-locales', 'en,de',
+            '--add-modules', 'jdk.localedata',
+            '--strip-java-debug-attributes', '--no-header-files', '--no-man-pages',
+            '--output', out.get().toString(),
+        ])
+    }
+}
+
+def register = { String name, String type, String folder ->
+    tasks.register(name) {
+        def execute = objects.newInstance(Executor)
+        def files = objects.newInstance(FileTool)
+        inputs.files(runtime)
+        inputs.dir('packaging')
+        def out = layout.buildDirectory.dir(folder)
+        outputs.dir(out)
+        def options = [
+            '--name', 'KeepAKey',
+            '--app-version', project.version.toString(),
+            '--vendor', 'Schliweb',
+            '--description', 'Reads and writes KeePass files',
+            '--module', 'de.schliweb.keepakey.desktop/de.schliweb.keepakey.desktop.Main',
+            '--icon', file(isMac ? 'packaging/icon.icns'
+                    : isWindows ? 'packaging/icon.ico' : 'packaging/icon.png').toString(),
+        ]
+        project.application.applicationDefaultJvmArgs.each { options += ['--java-options', it] }
+        if (isMac) {
+            options += ['--mac-package-identifier', 'de.schliweb.keepakey.desktop']
+        } else if (type == 'msi') {
+            // The same for every version, so that a new one replaces the old one.
+            options += ['--win-upgrade-uuid', 'A715772D-5A30-477E-A38F-82BDF6651E3D',
+                        '--win-menu', '--win-menu-group', 'Schliweb',
+                        '--win-per-user-install']
+        } else if (type == 'deb') {
+            // With the window's class, so that the dock shows the icon.
+            options += ['--resource-dir', file('packaging/linux').toString()]
+            options += ['--linux-package-name', 'keepakey', '--linux-shortcut',
+                        '--linux-app-category', 'utils',
+                        '--linux-menu-group', 'Utility']
+        }
+        doLast {
+            files.system.delete { it.delete(out) }
+            execute.run(["${jdk.get()}/bin/jpackage$exe".toString(), '--type', type,
+                         '--runtime-image', runtime.get().outputs.files.singleFile.toString(),
+                         '--dest', out.get().toString()] + options)
+        }
+    }
+}
+register('appImage', 'app-image', 'app')
+register('installer', isMac ? 'dmg' : isWindows ? 'msi' : 'deb', 'installer')

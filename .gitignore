@@ -1,0 +1,14 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+__pycache__/
+*.jks
+*.keystore
+*.key
+*.keyx
+*.kdb
+*.kdbx
+!core/src/test/resources/*.kdbx

@@ -1,0 +1,76 @@
+plugins { id 'com.android.application' version '9.1.0' }
+
+android {
+    namespace 'de.schliweb.keepakey'
+    compileSdk 36
+    buildToolsVersion '36.1.0'
+    defaultConfig {
+        applicationId 'de.schliweb.keepakey'
+        minSdk 28
+        targetSdk 36
+        versionCode providers.gradleProperty('appVersionCode').get().toInteger()
+        versionName providers.gradleProperty('appVersion').get()
+        // Runs the core's tests on a device, see CoreOnAndroid.
+        testInstrumentationRunner 'de.schliweb.keepakey.CoreOnAndroid'
+        // -PallowScreenshots is for looking at the app in the emulator; see the debug build type.
+        buildConfigField 'boolean', 'ALLOW_SCREENSHOTS', 'false'
+    }
+    buildFeatures { buildConfig true }
+    // Where the signing key is, stands outside the project: -PkeepakeySigning=<file> or in
+    // ~/.gradle/gradle.properties, a file with storeFile, storePassword, keyAlias, keyPassword.
+    def signing = new Properties()
+    if (project.hasProperty('keepakeySigning')) {
+        file(project.property('keepakeySigning')).withInputStream { signing.load(it) }
+        signingConfigs {
+            release {
+                storeFile file(signing.storeFile)
+                storePassword signing.storePassword
+                keyAlias signing.keyAlias
+                keyPassword signing.keyPassword
+            }
+        }
+    }
+    buildTypes {
+        release { signingConfig signing.isEmpty() ? null : signingConfigs.release }
+        debug {
+            buildConfigField 'boolean', 'ALLOW_SCREENSHOTS',
+                    project.hasProperty('allowScreenshots').toString()
+        }
+    }
+    lint {
+        abortOnError true
+    }
+    // The core is compiled here once more instead of being a library: only so does lint notice what
+    // the oldest Android does not have.
+    sourceSets.main.java.directories.add('../core/src/main/java')
+    sourceSets.androidTest.java.directories.add('../core/src/test/java')
+    sourceSets.androidTest.resources.directories.add('../core/src/test/resources')
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// The app has no dependencies, on purpose: nothing that sees the passwords comes from outside this
+// project and Android itself. JUnit only runs the tests and is not in the app.
+dependencies { androidTestImplementation 'junit:junit:4.13.2' }
+
+// Keeps it that way: the build fails if anything gets into the app.
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def runtime = variant.runtimeConfiguration
+    def check = tasks.register("check${variant.name.capitalize()}HasNoDependencies") {
+        def found = runtime.incoming.resolutionResult.rootComponent.map { it.dependencies*.toString() }
+        doLast {
+            if (!found.get().isEmpty()) {
+                throw new GradleException("The app must not have dependencies: ${found.get()}")
+            }
+        }
+    }
+    tasks.matching { it.name == "pre${variant.name.capitalize()}Build" }.configureEach { dependsOn check }
+}
+
+// For the checksums, see README.md: Android's resource compiler differs from system to system.
+def compilers = configurations.detachedConfiguration(*['osx', 'linux', 'windows'].collect {
+    dependencies.create("com.android.tools.build:aapt2:9.1.0-14792394:$it@jar")
+})
+tasks.register('resolveAll') { doLast { println "${compilers.files.size()} files" } }

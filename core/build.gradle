@@ -1,0 +1,27 @@
+plugins { id 'java-library' }
+
+group = 'de.schliweb'
+version = providers.gradleProperty('appVersion').get()
+
+sourceSets.main.java.srcDir 'src/module/java'
+
+// The Android app compiles the same source, see app/build.gradle, and understands no newer Java.
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17
+    options.encoding = 'UTF-8'
+    options.compilerArgs += ['-Xlint:all', '-Werror']
+}
+
+// Both apps get everything that sees the passwords from here, so there is no foreign code in it.
+dependencies { testImplementation 'junit:junit:4.13.2' }
+tasks.named('jar') {
+    def foreign = configurations.runtimeClasspath.incoming.resolutionResult.rootComponent
+            .map { it.dependencies*.toString() }
+    doFirst {
+        if (!foreign.get().isEmpty()) {
+            throw new GradleException("Not allowed in the core: ${foreign.get()}")
+        }
+    }
+}
+
+test { maxHeapSize = '2g' }

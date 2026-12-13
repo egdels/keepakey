@@ -1,0 +1,267 @@
+package de.schliweb.keepakey.kdbx;
+
+import de.schliweb.keepakey.kdbx.KdbxException.Reason;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import javax.xml.parsers.ParserConfigurationException;
+import javax.xml.parsers.SAXParser;
+import javax.xml.parsers.SAXParserFactory;
+import org.xml.sax.Attributes;
+import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
+import org.xml.sax.SAXNotRecognizedException;
+import org.xml.sax.SAXParseException;
+import org.xml.sax.ext.DefaultHandler2;
+
+/**
+ * One element of the XML inside a database. Everything the app does not know stays in here and is
+ * written back as it was.
+ */
+final class Node {
+    final String name;
+    final Map<String, String> attributes = new TreeMap<>();
+    final List<Node> children = new ArrayList<>();
+    String text;
+
+    /** The content of a protected value, decrypted; {@link #text} is then empty. */
+    byte[] secret;
+
+    Node(String name, String text, Node... children) {
+        this.name = name;
+        this.text = text;
+        this.children.addAll(List.of(children));
+    }
+
+    Node(String name) {
+        this(name, "");
+    }
+
+    Node copy() {
+        Node copy = new Node(name, text);
+        copy.attributes.putAll(attributes);
+        copy.secret = secret; // never changed, only replaced
+        for (Node child : children) {
+            copy.children.add(child.copy());
+        }
+        return copy;
+    }
+
+    /** The first child of this name, or null. */
+    Node child(String name) {
+        for (Node child : children) {
+            if (child.name.equals(name)) {
+                return child;
+            }
+        }
+        return null;
+    }
+
+    /** A child's text, or an empty one. */
+    String text(String name) {
+        Node child = child(name);
+        return child == null ? "" : child.content();
+    }
+
+    String content() {
+        return secret == null ? text : new String(secret, StandardCharsets.UTF_8);
+    }
+
+    /** Sets a child's text, adding the child at the end if there is none. */
+    void set(String name, String text) {
+        Node child = child(name);
+        if (child == null) {
+            children.add(new Node(name, text));
+        } else {
+            child.text = text;
+        }
+    }
+
+    boolean same(Node other) {
+        if (!name.equals(other.name)
+                || !text.equals(other.text)
+                || !attributes.equals(other.attributes)
+                || !Arrays.equals(secret, other.secret)
+                || children.size() != other.children.size()) {
+            return false;
+        }
+        for (int i = 0; i < children.size(); i++) {
+            if (!children.get(i).same(other.children.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------ reading
+
+    private static final String LEXICAL_HANDLER =
+            "http://xml.org/sax/properties/lexical-handler";
+
+    private static final List<String> NO_LIMITS =
+            List.of("maxGeneralEntitySizeLimit", "totalEntitySizeLimit");
+
+    static Node parse(byte[] xml, int offset, StreamCipher cipher) throws KdbxException {
+        Parser parser = new Parser(cipher);
+        try {
+            SAXParser sax = SAXParserFactory.newInstance().newSAXParser();
+            sax.getXMLReader().setProperty(LEXICAL_HANDLER, parser);
+            liftLimits(sax);
+            sax.parse(
+                    new InputSource(new ByteArrayInputStream(xml, offset, xml.length - offset)),
+                    parser);
+        } catch (SAXException | IOException e) {
+            throw new KdbxException(Reason.DAMAGED, "XML"); // the cause may quote the content
+        } catch (ParserConfigurationException e) {
+            throw new IllegalStateException(e);
+        }
+        if (!parser.root.name.equals("KeePassFile")) {
+            throw new KdbxException(Reason.DAMAGED, "XML root");
+        }
+        return parser.root;
+    }
+
+    /**
+     * Java counts every &amp;amp; as an entity and gives up after 100,000. What the limits are
+     * against needs a document type, which is refused here. Android has no such limits.
+     */
+    private static void liftLimits(SAXParser sax) throws SAXException {
+        for (String limit : NO_LIMITS) {
+            try {
+                sax.setProperty("jdk.xml." + limit, "0");
+            } catch (SAXNotRecognizedException e) {
+                return;
+            }
+        }
+    }
+
+    private static final class Parser extends DefaultHandler2 {
+        private final StreamCipher cipher;
+        private final Deque<Node> open = new ArrayDeque<>();
+        private final Deque<StringBuilder> texts = new ArrayDeque<>();
+        private Node root;
+
+        Parser(StreamCipher cipher) {
+            this.cipher = cipher;
+        }
+
+        /**
+         * No KeePass file has one. It comes before anything it could bring along: nothing outside
+         * the database is ever loaded, and nothing inside it can blow up the memory.
+         */
+        @Override
+        public void startDTD(String name, String publicId, String systemId) throws SAXException {
+            throw new SAXException("document type");
+        }
+
+        @Override
+        public void startElement(String uri, String localName, String name, Attributes attributes) {
+            Node node = new Node(name);
+            for (int i = 0; i < attributes.getLength(); i++) {
+                node.attributes.put(attributes.getQName(i), attributes.getValue(i));
+            }
+            open.push(node);
+            texts.push(new StringBuilder());
+        }
+
+        @Override
+        public void characters(char[] chars, int start, int length) {
+            texts.element().append(chars, start, length);
+        }
+
+        @Override
+        public void endElement(String uri, String localName, String name) {
+            Node node = open.pop();
+            String text = texts.pop().toString();
+            if ("true".equalsIgnoreCase(node.attributes.get("Protected"))) {
+                // The cipher runs through all protected values in the order of the document.
+                node.secret = cipher.apply(Base64.getMimeDecoder().decode(text));
+            } else if (node.children.isEmpty()) {
+                node.text = text; // otherwise it is the indentation between the children
+            }
+            if (open.isEmpty()) {
+                root = node;
+            } else {
+                open.element().children.add(node);
+            }
+        }
+
+        /** The default would write what is wrong to the terminal. */
+        @Override
+        public void fatalError(SAXParseException e) throws SAXException {
+            throw e;
+        }
+    }
+
+    // ------------------------------------------------------------ writing
+
+    byte[] xml(StreamCipher cipher) {
+        StringBuilder out =
+                new StringBuilder("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>\n");
+        write(out, cipher);
+        return out.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void write(StringBuilder out, StreamCipher cipher) {
+        out.append('<').append(name);
+        attributes.forEach(
+                (key, value) ->
+                        out.append(' ').append(key).append("=\"").append(escape(value)).append('"'));
+        String content =
+                secret == null
+                        ? escape(text)
+                        : Base64.getEncoder().encodeToString(cipher.apply(secret));
+        if (content.isEmpty() && children.isEmpty()) {
+            out.append("/>");
+            return;
+        }
+        out.append('>').append(content);
+        for (Node child : children) {
+            child.write(out, cipher);
+        }
+        out.append("</").append(name).append('>');
+    }
+
+    /** Without the characters that XML cannot hold, e.g. from something pasted. */
+    static String clean(String text) {
+        StringBuilder result = new StringBuilder(text.length());
+        text.codePoints().filter(Node::isAllowed).forEach(result::appendCodePoint);
+        return result.toString();
+    }
+
+    private static boolean isAllowed(int c) {
+        return (c >= 0x20 || c == '\t' || c == '\n' || c == '\r')
+                && !(c >= 0xD800 && c <= 0xDFFF) // half of a pair
+                && c != 0xFFFE
+                && c != 0xFFFF;
+    }
+
+    private static String escape(String text) {
+        StringBuilder result = new StringBuilder(text.length());
+        text.codePoints()
+                .filter(Node::isAllowed)
+                .forEach(
+                        c -> {
+                            switch (c) {
+                                case '&' -> result.append("&amp;");
+                                case '<' -> result.append("&lt;");
+                                case '>' -> result.append("&gt;");
+                                case '"' -> result.append("&quot;");
+                                // Left as they are, a reader would turn them into plain line
+                                // feeds or spaces.
+                                case '\r' -> result.append("&#13;");
+                                case '\t' -> result.append("&#9;");
+                                default -> result.appendCodePoint(c);
+                            }
+                        });
+        return result.toString();
+    }
+}

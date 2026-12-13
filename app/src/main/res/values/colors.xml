@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand">#2E7D32</color>
+    <color name="accent">#2E7D32</color>
+    <color name="screen">#FAFAF7</color>
+    <color name="text">#1B1B1F</color>
+    <color name="muted">#5F6368</color>
+    <color name="outline">#8A8D91</color>
+    <color name="error">#B3261E</color>
+</resources>

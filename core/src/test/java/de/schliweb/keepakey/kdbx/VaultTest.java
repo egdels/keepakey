@@ -1,0 +1,664 @@
+package de.schliweb.keepakey.kdbx;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import de.schliweb.keepakey.kdbx.Entry.Extra;
+import de.schliweb.keepakey.kdbx.KdbxException.Reason;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.stream.Collectors;
+import org.junit.Before;
+import org.junit.Test;
+
+/** On databases written by other software, see tools/make_test_databases.py. */
+public class VaultTest {
+    private static final String PASSWORD = "Prüf-Passwort 1 €";
+    private static final List<String> ALL =
+            List.of(
+                    "kdbx3_gzip",
+                    "kdbx3_plain",
+                    "kdbx4_argon2d",
+                    "kdbx4_argon2id",
+                    "kdbx4_chacha20",
+                    "kdbx4_attachments",
+                    "kdbx3_attachments");
+    private static final Instant NOW = Instant.ofEpochSecond(1_700_000_000);
+    private static final String OUT = System.getenv("VAULT_OUT");
+
+    @Before
+    public void language() {
+        Locale.setDefault(Locale.GERMANY);
+    }
+
+    private static byte[] data(String name) throws Exception {
+        try (InputStream in = VaultTest.class.getResourceAsStream("/" + name + ".kdbx")) {
+            return Vault.load(in);
+        }
+    }
+
+    private static byte[] key(String password) {
+        return Vault.key(password.toCharArray(), null);
+    }
+
+    private static Vault vault(String name) throws Exception {
+        return Vault.open(data(name), key(PASSWORD));
+    }
+
+    private static <T> T last(List<T> list) {
+        return list.get(list.size() - 1);
+    }
+
+    private static Vault again(Vault vault) throws Exception {
+        return Vault.open(vault.encoded(), key(PASSWORD));
+    }
+
+    private static Entry entry(Vault vault, String title) {
+        return vault.entries().stream().filter(e -> e.title().equals(title)).findFirst().get();
+    }
+
+    private static Reason failure(byte[] data, String password) {
+        return assertThrows(KdbxException.class, () -> Vault.open(data, key(password))).reason();
+    }
+
+    private static void check(Vault vault) {
+        assertEquals(
+                List.of("Äpfel", "Beispiel-Shop", "Postfach", "Verweis"),
+                vault.entries().stream().map(Entry::title).collect(Collectors.toList()));
+        Entry shop = entry(vault, "Beispiel-Shop");
+        assertEquals("erika", shop.userName());
+        assertEquals("Geh€im & <sicher> \"1\"", shop.password());
+        assertEquals("Zeile 1\nZeile 2", shop.notes());
+        assertEquals("Internet", shop.path());
+        Entry mail = entry(vault, "Postfach");
+        assertEquals("päßwörd ✓", mail.password());
+        assertEquals("altes Passwort", mail.previousPassword());
+        assertEquals("", shop.previousPassword());
+        assertEquals("Internet / E-Mail", mail.path());
+        assertEquals(2, mail.extras().size());
+        assertTrue(mail.extras().contains(new Extra("PIN", "4711", true)));
+        assertTrue(mail.extras().contains(new Extra("Kundennummer", "K-1", false)));
+        assertEquals("päßwörd ✓", entry(vault, "Verweis").password());
+        assertEquals(
+                List.of("", "Internet", "Internet / E-Mail"),
+                vault.groups().stream().map(Vault.Group::path).collect(Collectors.toList()));
+    }
+
+    private static Draft with(Draft d, String password, String notes, List<Extra> extras) {
+        return new Draft(d.title(), d.userName(), password, d.url(), notes, extras);
+    }
+
+    @Test
+    public void reads() throws Exception {
+        for (String name : ALL) {
+            check(vault(name));
+        }
+    }
+
+    @Test
+    public void unchangedWritingKeepsEverything() throws Exception {
+        for (String name : ALL) {
+            Vault vault = vault(name);
+            byte[] first = vault.encoded();
+            byte[] second = vault.encoded();
+            assertFalse("fresh keys every time", Arrays.equals(first, second));
+            check(Vault.open(first, key(PASSWORD)));
+            // Through several generations, down to the last unknown element.
+            KdbxFile original = KdbxFile.read(data(name), key(PASSWORD));
+            byte[] third = Vault.open(second, key(PASSWORD)).encoded();
+            assertTrue(name, KdbxFile.read(third, key(PASSWORD)).holdsTheSame(original));
+        }
+    }
+
+    @Test
+    public void updates() throws Exception {
+        for (String name : ALL) {
+            Vault vault = vault(name);
+            String id = entry(vault, "Postfach").id();
+            Draft before = vault.draft(id);
+            List<Extra> extras = new ArrayList<>(before.extras());
+            extras.removeIf(extra -> extra.name().equals("Kundennummer"));
+            extras.add(new Extra("Frage", "Antwort", true));
+            Vault changed = vault.copy();
+            assertTrue(
+                    changed.update(
+                            id,
+                            with(
+                                    before,
+                                    "neu & <besser>\r\n\t😀",
+                                    "a\r\nb\tc\u0001d\ud83d",
+                                    extras),
+                            NOW));
+            check(vault); // the copy has a life of its own
+
+            Vault again = again(changed);
+            Entry after = entry(again, "Postfach");
+            assertEquals("neu & <besser>\r\n\t😀", after.password());
+            assertEquals("line ends stay, what XML cannot hold goes", "a\r\nb\tcd", after.notes());
+            assertEquals(extras, after.extras());
+            assertEquals(NOW, after.changed());
+            assertEquals("the link follows", after.password(), entry(again, "Verweis").password());
+            assertEquals(entry(vault, "Beispiel-Shop"), entry(again, "Beispiel-Shop"));
+            assertEquals(List.of("altes Passwort", "päßwörd ✓"), history(again, id));
+            assertFalse(again.update("gibt es nicht", before, NOW));
+        }
+    }
+
+    private static List<String> history(Vault vault, String id) throws Exception {
+        Node entry = find(KdbxFile.read(vault.encoded(), key(PASSWORD)).root, id);
+        List<String> passwords = new ArrayList<>();
+        for (Node old : entry.child("History").children) {
+            for (Node field : old.children) {
+                if (field.name.equals("String") && field.text("Key").equals("Password")) {
+                    passwords.add(field.text("Value"));
+                }
+            }
+        }
+        return passwords;
+    }
+
+    private static Node root(Vault vault) throws Exception {
+        return KdbxFile.read(vault.encoded(), key(PASSWORD)).root;
+    }
+
+    private static void add(Vault vault, Draft draft, String group) {
+        assertTrue(vault.add(Vault.newId(), draft, group, NOW));
+    }
+
+    private static List<Node> all(Node node, String name) {
+        List<Node> found = new ArrayList<>();
+        if (node.name.equals(name)) {
+            found.add(node);
+        }
+        node.children.forEach(child -> found.addAll(all(child, name)));
+        return found;
+    }
+
+    /** With something another program might have written. */
+    private static Vault odd(String name, java.util.function.Consumer<KdbxFile> change)
+            throws Exception {
+        KdbxFile file = KdbxFile.read(data(name), key(PASSWORD));
+        change.accept(file);
+        return Vault.open(file.encoded(key(PASSWORD)), key(PASSWORD));
+    }
+
+    @Test
+    public void datesOfOtherPrograms() throws Exception {
+        for (String date :
+                List.of(
+                        "2020-01-02T03:04:05.987Z",
+                        "2020-01-02T03:04:05",
+                        "2020-01-02T05:04:05+02:00",
+                        "2020-01-02T03:04:05Z")) {
+            Vault vault =
+                    odd(
+                            "kdbx3_gzip",
+                            file ->
+                                    all(file.root, "Times")
+                                            .forEach(
+                                                    times -> {
+                                                        times.set("LastModificationTime", date);
+                                                        times.set("ExpiryTime", date);
+                                                    }));
+            vault.changeKey(key(PASSWORD), NOW);
+            for (Node times : all(root(vault), "Times")) {
+                for (String name : List.of("LastModificationTime", "ExpiryTime")) {
+                    assertEquals(
+                            date,
+                            Instant.parse("2020-01-02T03:04:05Z"),
+                            Times.parse(times.text(name)));
+                }
+            }
+        }
+        Vault strange =
+                odd(
+                        "kdbx3_gzip",
+                        file -> all(file.root, "ExpiryTime").forEach(node -> node.text = "bald"));
+        strange.changeKey(key(PASSWORD), NOW); // no reason not to
+        check(again(strange));
+    }
+
+    @Test
+    public void twoEntriesWithTheSameId() throws Exception {
+        for (int round = 0; round < 2; round++) {
+            Vault vault =
+                    odd(
+                            "kdbx4_argon2d",
+                            file -> {
+                                Node group = all(file.root, "Group").get(1);
+                                Node twin = all(file.root, "Entry").get(0).copy();
+                                for (Node field : twin.children) {
+                                    if (field.text("Key").equals("Title")) {
+                                        field.set("Value", "Zwilling");
+                                    }
+                                }
+                                group.children.add(0, twin);
+                            });
+            assertEquals(5, vault.entries().stream().map(Entry::id).distinct().count());
+            String id = entry(vault, "Zwilling").id();
+            assertEquals("Zwilling", vault.draft(id).title());
+            assertEquals("the same one every time", id, entry(again(vault), "Zwilling").id());
+            assertTrue(vault.trash(id, NOW));
+            check(again(vault));
+        }
+    }
+
+    @Test
+    public void anUnreadableIdIsNoObstacle() throws Exception {
+        Vault vault =
+                odd("kdbx4_argon2d", file -> last(all(file.root, "Entry")).set("UUID", "!"));
+        assertEquals(4, vault.entries().size());
+    }
+
+    /** Switched off, it is taken again instead of adding a second one. */
+    @Test
+    public void aSwitchedOffRecycleBin() throws Exception {
+        Vault vault =
+                odd(
+                        "kdbx4_odd",
+                        file -> file.root.child("Meta").set("RecycleBinEnabled", "False"));
+        int groups = all(root(vault), "Group").size();
+        String id = entry(vault, "Zum Papierkorb").id();
+        assertTrue(vault.trash(id, NOW));
+        assertEquals(groups, all(root(vault), "Group").size());
+        assertNull(vault.draft(id));
+    }
+
+    @Test
+    public void remembersTheGroupBeforeTheRecycleBin() throws Exception {
+        for (String name : ALL) {
+            byte[] data = data(name);
+            Vault vault = vault(name);
+            String id = entry(vault, "Postfach").id();
+            String group = last(vault.groups()).id();
+            vault.trash(id, NOW);
+            boolean isKnown = data[10] == 4 && data[8] == 1;
+            assertEquals(name, isKnown ? group : "", find(root(vault), id).text("PreviousParentGroup"));
+        }
+    }
+
+    @Test
+    public void knowsWeakKeyDerivations() throws Exception {
+        for (String name : ALL) {
+            Vault vault = vault(name);
+            if (name.startsWith("kdbx3")) {
+                assertTrue(name, vault.isWeak());
+            }
+            vault.changeKey(key("völlig neues Passwort"), NOW);
+            assertFalse(name, vault.isWeak());
+        }
+    }
+
+    /** A hostile file could otherwise keep the computer busy for days. */
+    @Test
+    public void excessiveKeyDerivationsAreRefused() throws Exception {
+        byte[] good = data("kdbx4_argon2d");
+        for (Object[] one :
+                new Object[][] {
+                    {"I", Bytes.le64(1L << 30)},
+                    {"P", Bytes.le32(65)},
+                    {"M", Bytes.le64(4L << 30)},
+                }) {
+            byte[] name = ((String) one[0]).getBytes(StandardCharsets.US_ASCII);
+            byte[] value = (byte[]) one[1];
+            byte[] bad = good.clone();
+            byte[] mark = Bytes.join(Bytes.le32(1), name, Bytes.le32(value.length));
+            int at = 0;
+            while (!Arrays.equals(mark, Arrays.copyOfRange(bad, at, at + mark.length))) {
+                at++;
+            }
+            System.arraycopy(value, 0, bad, at + mark.length, value.length);
+            int end = 12;
+            while (bad[end] != 0) {
+                end += 5 + java.nio.ByteBuffer.wrap(bad, end + 1, 4)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt();
+            }
+            end += 5 + bad[end + 1];
+            byte[] hash = Bytes.sha256(Arrays.copyOf(bad, end));
+            System.arraycopy(hash, 0, bad, end, 32);
+            assertEquals((String) one[0], Reason.UNSUPPORTED, failure(bad, PASSWORD));
+        }
+    }
+
+    @Test
+    public void aCopyHasItsOwnKey() throws Exception {
+        Vault vault = vault("kdbx4_argon2d");
+        Vault copy = vault.copy();
+        vault.forget();
+        assertFalse(vault.isKey(key(PASSWORD)));
+        check(again(copy));
+    }
+
+    private static Node find(Node node, String id) {
+        if (node.name.equals("Entry") && node.text("UUID").equals(id)) {
+            return node;
+        }
+        for (Node child : node.children) {
+            Node found = find(child, id);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    @Test
+    public void historyIsLimitedAndOnlyForChanges() throws Exception {
+        Vault vault = vault("kdbx4_argon2d");
+        String mail = entry(vault, "Postfach").id();
+        vault.update(mail, vault.draft(mail), NOW);
+        assertEquals(List.of("altes Passwort"), history(vault, mail));
+        String id = entry(vault, "Beispiel-Shop").id();
+        for (int i = 0; i < 15; i++) {
+            vault.update(id, with(vault.draft(id), "" + i, "", List.of()), NOW);
+        }
+        assertEquals(
+                List.of("4", "5", "6", "7", "8", "9", "10", "11", "12", "13"), history(vault, id));
+    }
+
+    @Test
+    public void aLinkStaysALinkWhenAnotherFieldChanges() throws Exception {
+        Vault vault = vault("kdbx4_argon2d");
+        String id = entry(vault, "Verweis").id();
+        Draft draft = vault.draft(id);
+        assertTrue(draft.password().startsWith("{REF:P@I:"));
+        vault.update(id, with(draft, draft.password(), "x", draft.extras()), NOW);
+        assertEquals(draft.password(), vault.draft(id).password());
+    }
+
+    @Test
+    public void addsAndTrashes() throws Exception {
+        for (String name : ALL) {
+            Vault vault = vault(name);
+            Draft draft = new Draft("Neu", "", "geheim", "", "", List.of());
+            String from = last(vault.groups()).id();
+            String id = Vault.newId();
+            assertTrue(vault.add(id, draft, from, NOW));
+            assertFalse("only once", vault.add(id, draft, from, NOW));
+            vault = again(vault);
+            assertEquals("Internet / E-Mail", entry(vault, "Neu").path());
+            assertEquals("geheim", entry(vault, "Neu").password());
+            assertTrue(vault.trash(id, NOW));
+            vault = again(vault);
+            check(vault);
+            Node entry = find(root(vault), id);
+            assertEquals("in the recycle bin", "geheim", entry.children.stream()
+                    .filter(n -> n.name.equals("String") && n.text("Key").equals("Password"))
+                    .findFirst().get().text("Value"));
+            // There it cannot be changed by mistake.
+            assertNull(vault.draft(id));
+            assertFalse(vault.update(id, draft, NOW));
+            assertFalse(vault.trash(id, NOW));
+        }
+    }
+
+    @Test
+    public void wrongPassword() throws Exception {
+        for (String name : ALL) {
+            Reason expected =
+                    name.startsWith("kdbx3")
+                            ? Reason.WRONG_PASSWORD_OR_DAMAGED
+                            : Reason.WRONG_PASSWORD;
+            assertEquals(name, expected, failure(data(name), "falsch"));
+        }
+    }
+
+    @Test
+    public void notADatabase() {
+        assertEquals(Reason.NOT_KDBX, failure(new byte[0], PASSWORD));
+        assertEquals(Reason.NOT_KDBX, failure("Titel;Passwort;Adresse".getBytes(), PASSWORD));
+    }
+
+    /** Wherever a file is cut off or changed, there is an error and never a result or a crash. */
+    @Test
+    public void damagedFilesAreRefused() throws Exception {
+        byte[] good = data("kdbx4_argon2d");
+        for (int length = 0; length < good.length; length += 7) {
+            failure(Arrays.copyOf(good, length), PASSWORD);
+        }
+        for (int i = 8; i < good.length; i += 5) {
+            byte[] bad = good.clone();
+            bad[i] ^= 0x10;
+            failure(bad, PASSWORD);
+        }
+    }
+
+    /** Cut off by an interrupted copy, also the old format must not blame the password. */
+    @Test
+    public void cutOffIsNotAWrongPassword() throws Exception {
+        for (String name : List.of("kdbx3_gzip", "kdbx3_plain")) {
+            byte[] good = data(name);
+            for (int length = 12; length < good.length; length += 13) {
+                assertEquals(name, Reason.DAMAGED, failure(Arrays.copyOf(good, length), PASSWORD));
+            }
+        }
+    }
+
+    /** In the old format only the hash inside protects the header, e.g. the passwords' key. */
+    @Test
+    public void aChangedHeaderIsRefused() throws Exception {
+        byte[] good = data("kdbx3_gzip");
+        int end = 12;
+        while (good[end] != 0) {
+            end += 3 + (good[end + 1] & 0xff);
+        }
+        for (int i = 8; i < end + 7; i++) {
+            if (i != 10) {
+                byte[] bad = good.clone();
+                bad[i] ^= 1;
+                failure(bad, PASSWORD);
+            }
+        }
+    }
+
+    @Test
+    public void linksIntoTheRecycleBinAndFieldsWithoutValue() throws Exception {
+        Vault vault = vault("kdbx4_odd");
+        Entry entry = entry(vault, "Zum Papierkorb");
+        assertEquals("weg", entry.password());
+        Draft draft = vault.draft(entry.id());
+        Extra empty = draft.extras().get(0);
+        Extra full = new Extra(empty.name(), "voll", empty.hidden());
+        vault.update(entry.id(), with(draft, draft.password(), "", List.of(full)), NOW);
+        assertEquals(List.of(full), entry(again(vault), "Zum Papierkorb").extras());
+    }
+
+    @Test
+    public void changesTheKey() throws Exception {
+        for (String name : ALL) {
+            Vault original = vault(name);
+            Vault vault = original.copy();
+            List<String> attachments = KdbxFile.read(data(name), key(PASSWORD)).attachments();
+            int expected = name.equals("kdbx3_attachments") ? 4 : name.equals("kdbx4_attachments") ? 2 : 0;
+            assertEquals(name, expected, attachments.size());
+            assertTrue(vault.isKey(key(PASSWORD)) && !vault.isKey(key("falsch")));
+            assertEquals(name.startsWith("kdbx3"), vault.isOldFormat());
+            byte[] key = key("völlig neues Passwort");
+            vault.changeKey(key, NOW);
+            byte[] data = vault.encoded();
+
+            assertEquals(Reason.WRONG_PASSWORD, failure(data, PASSWORD));
+            Vault again = Vault.open(data, key);
+            check(again);
+            assertEquals(original.entries(), again.entries());
+            assertFalse(again.isOldFormat());
+            KdbxFile file = KdbxFile.read(data, key);
+            assertEquals(attachments, file.attachments());
+            String changed = file.root.child("Meta").text("MasterKeyChanged");
+            assertEquals(NOW, Times.parse(changed));
+            save("neu_" + name + ".kdbx", data);
+        }
+    }
+
+    @Test
+    public void keyFiles() throws Exception {
+        byte[] key = new byte[32];
+        for (int i = 0; i < key.length; i++) {
+            key[i] = (byte) i;
+        }
+        assertArrayEquals(key, KeyFile.key(key));
+        assertArrayEquals(
+                key, KeyFile.key(Bytes.hex(key).getBytes(StandardCharsets.US_ASCII)));
+        Vault vault = Vault.open(data("kdbx4_keyfile"), Vault.key(PASSWORD.toCharArray(), key));
+        check(vault);
+        assertEquals(Reason.WRONG_PASSWORD, failure(data("kdbx4_keyfile"), PASSWORD));
+
+        byte[] made = KeyFile.make();
+        assertEquals(32, KeyFile.key(made).length);
+        assertFalse(Arrays.equals(made, KeyFile.make()));
+        byte[] both = Vault.key(PASSWORD.toCharArray(), KeyFile.key(made));
+        vault.changeKey(both, NOW);
+        check(Vault.open(vault.encoded(), both));
+        save("mit_datei.kdbx", vault.encoded());
+        save("datei.keyx", made);
+    }
+
+    @Test
+    public void thePasswordIsOverwritten() {
+        char[] password = PASSWORD.toCharArray();
+        Vault.key(password, null);
+        assertEquals("\0".repeat(PASSWORD.length()), new String(password));
+    }
+
+    @Test
+    public void canBeCancelled() throws Exception {
+        byte[] data = data("kdbx4_argon2d");
+        byte[] key = key(PASSWORD);
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(CancellationException.class, () -> Vault.open(data, key));
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    /** The parser's limits must not stand in the way of a large database. */
+    @Test
+    public void largeDatabases() throws Exception {
+        Vault vault = vault("kdbx4_argon2d");
+        String group = vault.groups().get(0).id();
+        for (int i = 0; i < 5000; i++) {
+            add(vault, new Draft("Eintrag " + i, "u", "p" + i, "", "n".repeat(400), List.of()), group);
+        }
+        add(vault, new Draft("Groß", "", "", "", "Ä".repeat(20_000_000), List.of()), group);
+        add(vault, new Draft("Zeichen", "", "", "", "&<>\r\t".repeat(200_000), List.of()), group);
+        assertEquals(5006, again(vault).entries().size());
+    }
+
+    @Test
+    public void mergesWhatBothHaveChanged() {
+        Extra pin = new Extra("PIN", "1", true);
+        Draft before = new Draft("T", "u", "p", "", "n", List.of(pin, new Extra("A", "a", false)));
+        Draft typed = new Draft("T", "u", "mein", "", "n2", List.of(pin));
+        Draft theirs =
+                new Draft(
+                        "T neu",
+                        "u",
+                        "ihr",
+                        "",
+                        "n",
+                        List.of(
+                                new Extra("PIN", "2", true),
+                                new Extra("A", "b", false),
+                                new Extra("N", "x", false)));
+        Draft.Merged merged = Draft.merge(before, typed, theirs);
+        assertEquals(List.of("Password", "A"), merged.conflicts());
+        assertEquals(
+                new Draft("T neu", "u", "mein", "", "n2", theirs.extras()), merged.draft());
+    }
+
+    /** For a look with other software: writes changed databases into the folder $VAULT_OUT. */
+    private static void save(String name, byte[] data) throws Exception {
+        if (OUT != null) {
+            Files.write(Path.of(OUT, name), data);
+        }
+    }
+
+    @Test
+    public void writesForOthers() throws Exception {
+        for (String name : ALL) {
+            Vault vault = vault(name);
+            String id = entry(vault, "Postfach").id();
+            Draft draft = vault.draft(id);
+            List<Extra> extras = new ArrayList<>(draft.extras());
+            extras.add(new Extra("Geheimfrage", "Hund", true));
+            vault.update(id, with(draft, "geändert & <neu> 😀", draft.notes(), extras), NOW);
+            Draft added = new Draft("Vom PC", "", "pc", "", "", List.of());
+            add(vault, added, vault.groups().get(1).id());
+            vault.trash(entry(vault, "Äpfel").id(), NOW);
+            save(name + ".kdbx", vault.encoded());
+        }
+    }
+
+    @Test
+    public void lastChange() throws Exception {
+        for (String name : ALL) {
+            Vault vault = vault(name);
+            Instant changed = vault.lastChange();
+            assertTrue(name, changed.isAfter(NOW) && changed.isBefore(Instant.now()));
+            Instant later = changed.plusSeconds(60);
+            vault.trash(entry(vault, "Postfach").id(), later);
+            assertEquals("also a deletion", later, again(vault).lastChange());
+        }
+    }
+
+    @Test
+    public void refusesOtherFilesEarly() throws Exception {
+        InputStream endless =
+                new InputStream() {
+                    @Override
+                    public int read() {
+                        return 'x';
+                    }
+                };
+        assertEquals(
+                Reason.NOT_KDBX,
+                assertThrows(KdbxException.class, () -> Vault.load(endless)).reason());
+        byte[] good = data("kdbx4_argon2d");
+        assertArrayEquals(good, Vault.load(new ByteArrayInputStream(good)));
+    }
+
+    /** It could load other files, or fill the memory by naming itself again and again. */
+    @Test
+    public void aDocumentTypeIsRefused() throws Exception {
+        for (String type :
+                List.of(
+                        "<!DOCTYPE KeePassFile>",
+                        "<!DOCTYPE KeePassFile SYSTEM \"file:///etc/hosts\">",
+                        "<!DOCTYPE KeePassFile [<!ENTITY a \"aaaa\"><!ENTITY b \"&a;&a;&a;\">]>")) {
+            byte[] xml = (type + "<KeePassFile>x</KeePassFile>").getBytes(StandardCharsets.UTF_8);
+            assertEquals(
+                    Reason.DAMAGED,
+                    assertThrows(KdbxException.class, () -> Node.parse(xml, 0, null)).reason());
+        }
+        byte[] xml = "<KeePassFile>x &amp; y</KeePassFile>".getBytes(StandardCharsets.UTF_8);
+        assertEquals("x & y", Node.parse(xml, 0, null).text);
+    }
+
+    @Test
+    public void passwords() {
+        Set<String> made = new HashSet<>();
+        for (int i = 0; i < 200; i++) {
+            String password = PasswordGenerator.make();
+            assertEquals(20, password.length());
+            assertTrue(password.chars().anyMatch(Character::isDigit));
+            made.add(password);
+        }
+        assertEquals(200, made.size());
+    }
+}

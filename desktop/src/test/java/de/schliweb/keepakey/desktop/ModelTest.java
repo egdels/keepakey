@@ -1,0 +1,378 @@
+package de.schliweb.keepakey.desktop;
+
+import static de.schliweb.keepakey.desktop.Texts.text;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeNoException;
+import static org.junit.Assume.assumeTrue;
+
+import de.schliweb.keepakey.kdbx.Draft;
+import de.schliweb.keepakey.kdbx.Entry;
+import de.schliweb.keepakey.kdbx.Vault;
+import de.schliweb.keepakey.desktop.SealedDraft.Editing;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import javafx.application.Platform;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+/** What happens if others write the same file, or the app locks at the wrong moment. */
+public class ModelTest {
+    private static final String PASSWORD = "Prüf-Passwort 1 €";
+    private static final String OTHER = "ein anderes Passwort";
+
+    @Rule public TemporaryFolder temporary = new TemporaryFolder();
+
+    private final Window view = new Window();
+    private Path file;
+    private Model model;
+
+    /** Stands in for the real one. */
+    private static final class Window implements Model.View {
+        Editing editing;
+        String notice;
+        final List<String> said = new ArrayList<>();
+        final List<Runnable> seen = new ArrayList<>();
+
+        @Override
+        public void refresh() {}
+
+        @Override
+        public void closeDialogs() {
+            editing = null;
+        }
+
+        @Override
+        public void problem(String text) {
+            said.add(text);
+        }
+
+        @Override
+        public void info(String title, String text, Runnable confirmed) {
+            said.add(title);
+            seen.add(confirmed);
+        }
+
+        @Override
+        public void conflict(boolean isEditing) {
+            said.add("conflict");
+        }
+
+        @Override
+        public void edit(Editing next, String hint) {
+            editing = next;
+            notice = hint;
+        }
+
+        @Override
+        public Editing editing() {
+            return editing;
+        }
+
+        @Override
+        public void closeEditor() {
+            editing = null;
+        }
+
+        @Override
+        public void saved() {}
+    }
+
+    @BeforeClass
+    public static void toolkit() throws Exception {
+        Locale.setDefault(Locale.GERMANY);
+        try {
+            Platform.startup(() -> {});
+        } catch (IllegalStateException e) {
+            // another test has started it
+        } catch (UnsupportedOperationException e) {
+            assumeNoException("no screen", e);
+        }
+        Platform.setImplicitExit(false);
+    }
+
+    @Before
+    public void open() throws Exception {
+        Path folder = temporary.newFolder("Sync").toPath();
+        file = folder.resolve("a.kdbx");
+        try (var in = ModelTest.class.getResourceAsStream("/kdbx4_argon2id.kdbx")) {
+            Files.copy(in, file);
+        }
+        fx(
+                () -> {
+                    Path app = temporary.getRoot().toPath().resolve("App");
+                    model = new Model(new Settings(app), view);
+                    model.choose(file);
+                    return null;
+                });
+        unlock(PASSWORD);
+        assertTrue(fx(() -> model.isOpen()));
+        assertEquals(List.of(text("weak.title")), view.said);
+        run(view.seen.getLast());
+        view.said.clear();
+    }
+
+    private static <T> T fx(Callable<T> action) throws Exception {
+        FutureTask<T> task = new FutureTask<>(action);
+        Platform.runLater(task);
+        return task.get(60, TimeUnit.SECONDS);
+    }
+
+    /** And waits until it is done. */
+    private void run(Runnable action) throws Exception {
+        fx(
+                () -> {
+                    action.run();
+                    return null;
+                });
+        while (fx(() -> model.isBusy())) {
+            Thread.sleep(10);
+        }
+    }
+
+    private void unlock(String password) throws Exception {
+        run(() -> model.unlock(password.toCharArray()));
+    }
+
+    private Vault disk(String password) throws Exception {
+        return Vault.open(Files.readAllBytes(file), Vault.key(password.toCharArray(), null));
+    }
+
+    private static Entry entry(List<Entry> entries, String title) {
+        return entries.stream().filter(e -> e.title().equals(title)).findFirst().orElse(null);
+    }
+
+    private static Draft titled(String title, String password) {
+        return new Draft(title, "", password, "", "", List.of());
+    }
+
+    private static Draft with(Draft d, String password) {
+        return new Draft(d.title(), d.userName(), password, d.url(), d.notes(), d.extras());
+    }
+
+    private void type(Draft draft) {
+        Editing e = view.editing;
+        view.editing = new Editing(e.id(), e.isNew(), e.group(), e.before(), draft);
+    }
+
+    private void beginNew(String title) throws Exception {
+        run(model::newEntry);
+        assertNotNull(view.editing);
+        type(titled(title, "geheim"));
+    }
+
+    private void change(String title, String password) throws Exception {
+        String id = entry(model.entries(), title).id();
+        run(
+                () -> {
+                    model.select(id);
+                    model.edit();
+                });
+        type(with(view.editing.draft(), password));
+    }
+
+    private void save() throws Exception {
+        run(() -> model.save(view.editing));
+    }
+
+    @Test
+    public void anEntryTrashedElsewhereIsNotChangedInTheRecycleBin() throws Exception {
+        change("Postfach", "neu");
+        Vault other = disk(PASSWORD);
+        other.trash(view.editing.id(), Instant.now());
+        Files.write(file, other.encoded());
+        save();
+        assertEquals(List.of("conflict"), view.said);
+        run(model::reload);
+        assertEquals(text("edit.gone"), view.notice);
+        save();
+        assertNull(view.editing);
+        assertEquals("neu", entry(disk(PASSWORD).entries(), "Postfach").password());
+    }
+
+    @Test
+    public void severalDraftsWait() throws Exception {
+        beginNew("Erster");
+        Vault other = disk(PASSWORD);
+        other.changeKey(Vault.key(OTHER.toCharArray(), null), Instant.now());
+        Files.write(file, other.encoded());
+        save();
+        run(model::reload);
+        assertFalse(model.isOpen());
+        unlock(OTHER);
+        assertEquals(text("draft.other.title"), view.said.getLast());
+        beginNew("Zweiter");
+        run(model::lock);
+        unlock(PASSWORD); // does not open the file any more, but the first draft
+        assertFalse(model.isOpen());
+        unlock(OTHER);
+        for (String title : List.of("Erster", "Zweiter")) {
+            assertEquals(title, view.editing.draft().title());
+            save();
+            run(model::editorClosed);
+        }
+        assertNull(view.editing);
+        assertFalse(model.hasDraft());
+        assertEquals(6, disk(OTHER).entries().size());
+    }
+
+    /** The former password is not needed a second time. */
+    @Test
+    public void aFoundDraftTakesTheNewPasswordFromThenOn() throws Exception {
+        severalDraftsWaitUntilFound();
+        run(model::lock);
+        unlock(OTHER);
+        assertEquals("Erster", view.editing.draft().title());
+    }
+
+    private void severalDraftsWaitUntilFound() throws Exception {
+        beginNew("Erster");
+        Vault other = disk(PASSWORD);
+        other.changeKey(Vault.key(OTHER.toCharArray(), null), Instant.now());
+        Files.write(file, other.encoded());
+        run(model::lock);
+        unlock(PASSWORD);
+        unlock(OTHER);
+        assertEquals("Erster", view.editing.draft().title());
+    }
+
+    @Test
+    public void theWarningOfAnOlderStateWaitsForTheUser() throws Exception {
+        byte[] old = Files.readAllBytes(file);
+        change("Postfach", "zwei");
+        save();
+        Files.write(file, old);
+        view.said.clear();
+        fx(
+                () -> {
+                    model.checkFile();
+                    model.lock(); // before the result is there
+                    return null;
+                });
+        Thread.sleep(1500);
+        unlock(PASSWORD);
+        assertEquals(List.of(text("older.title")), view.said);
+        run(model::lock);
+        unlock(PASSWORD);
+        assertEquals("not confirmed yet", 2, view.said.size());
+        run(view.seen.getLast());
+        run(model::lock);
+        unlock(PASSWORD);
+        assertEquals(2, view.said.size());
+    }
+
+    /** On a share that takes long: the entry is written, and waits as a draft as well. */
+    @Test
+    public void lockingWhileANewEntryIsWrittenDoesNotDoubleIt() throws Exception {
+        beginNew("Einmal");
+        fx(
+                () -> {
+                    model.save(view.editing);
+                    model.lock();
+                    return null;
+                });
+        for (int i = 0; i < 200 && disk(PASSWORD).entries().size() == 4; i++) {
+            Thread.sleep(50);
+        }
+        unlock(PASSWORD);
+        assertNull("nothing left to do", view.editing);
+        assertEquals(5, disk(PASSWORD).entries().size());
+        assertEquals("Einmal", model.selected().title());
+    }
+
+    @Test
+    public void unlockingCanBeGivenUp() throws Exception {
+        run(model::lock);
+        fx(
+                () -> {
+                    model.unlock(PASSWORD.toCharArray());
+                    assertTrue(model.isBusy());
+                    model.lock();
+                    assertFalse(model.isBusy());
+                    return null;
+                });
+        Thread.sleep(500);
+        assertFalse(fx(() -> model.isOpen()));
+        unlock(PASSWORD);
+        assertTrue(fx(() -> model.isOpen()));
+    }
+
+    @Test
+    public void aFailedKeyFileLeavesNothingBehind() throws Exception {
+        assumeTrue(Files.getFileStore(file).supportsFileAttributeView("posix"));
+        System.setProperty("user.home", temporary.getRoot().toString());
+        Path keyFile = temporary.newFolder("Stick").toPath().resolve("a.keyx");
+        Files.write(file, disk(PASSWORD).encoded()); // somebody else
+        List<String> refused = new ArrayList<>();
+        run(() -> model.addKeyFile(PASSWORD.toCharArray(), keyFile, refused::add));
+        assertEquals(List.of("conflict"), view.said);
+        assertFalse(Files.exists(keyFile));
+        assertNull(model.keyFile());
+        run(model::reload);
+        run(() -> model.addKeyFile(PASSWORD.toCharArray(), keyFile, refused::add));
+        assertEquals(List.of(), refused);
+        assertEquals(keyFile.toAbsolutePath().normalize(), model.keyFile());
+        assertEquals(
+                "rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(keyFile)));
+        run(model::lock);
+        unlock(PASSWORD);
+        assertTrue(model.isOpen() && model.usesKeyFile());
+    }
+
+    @Test
+    public void aBackupIsRecognisedThroughALink() throws Exception {
+        Path backups = model.backups();
+        Path link = temporary.getRoot().toPath().resolve("Link");
+        try {
+            Files.createSymbolicLink(link, backups);
+        } catch (java.io.IOException | UnsupportedOperationException e) {
+            assumeNoException(e);
+        }
+        Path copy;
+        try (var files = Files.list(link)) {
+            copy = files.filter(one -> one.toString().endsWith(".kdbx")).findFirst().get();
+        }
+        run(() -> model.choose(copy));
+        assertTrue(model.isBackup());
+        unlock(PASSWORD);
+        assertFalse(model.canEdit());
+        run(model::backToOwnFile);
+        assertEquals(file, model.path());
+    }
+
+    /** A file that keeps the computer busy must not get in the way. */
+    @Test
+    public void aCheckUnderWayDoesNotDelaySaving() throws Exception {
+        change("Postfach", "x");
+        Draft typed = view.editing.draft();
+        view.editing = null;
+        fx(
+                () -> {
+                    model.checkFile();
+                    model.edit();
+                    view.editing = new Editing(
+                            view.editing.id(), false, "", view.editing.before(), typed);
+                    model.save(view.editing);
+                    return null;
+                });
+        while (fx(() -> model.isBusy())) {
+            Thread.sleep(10);
+        }
+        assertEquals("x", entry(disk(PASSWORD).entries(), "Postfach").password());
+        run(model::checkFile); // and works again afterwards
+    }
+}

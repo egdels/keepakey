@@ -1,0 +1,172 @@
+package de.schliweb.keepakey.desktop;
+
+import de.schliweb.keepakey.kdbx.Draft;
+import de.schliweb.keepakey.kdbx.Entry.Extra;
+import de.schliweb.keepakey.kdbx.Vault;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
+/**
+ * What was being typed when the app locked itself, for after the unlocking: in memory only, and
+ * encrypted with a key made of the database's. Making it is slow on purpose, so that a picture of
+ * the memory does not make guessing the password any faster than the file itself does.
+ */
+final class SealedDraft {
+    /**
+     * @param id a new entry has one before it is saved, so that it cannot be saved twice
+     * @param group where a new one goes
+     * @param before what the entry held when the editing began
+     */
+    record Editing(String id, boolean isNew, String group, Draft before, Draft draft) {
+        boolean isChanged() {
+            return !draft.equals(before);
+        }
+
+        @Override
+        public String toString() {
+            return "Editing";
+        }
+    }
+
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    /** What drafts are sealed with while one database is open. */
+    static final class Key {
+        private final byte[] salt;
+        private final byte[] bytes;
+
+        private Key(byte[] salt, byte[] bytes) {
+            this.salt = salt;
+            this.bytes = bytes;
+        }
+
+        /** Takes a moment, so not on the JavaFX thread. */
+        static Key make(byte[] databaseKey) {
+            byte[] salt = new byte[16];
+            RANDOM.nextBytes(salt);
+            return new Key(salt, Vault.stretch(databaseKey, salt));
+        }
+
+        void forget() {
+            Arrays.fill(bytes, (byte) 0);
+        }
+    }
+
+    private final byte[] salt;
+    private final byte[] nonce = new byte[12];
+    private final byte[] sealed;
+
+    /** Once the password it belongs to has been entered. */
+    private volatile byte[] found;
+
+    SealedDraft(Editing editing, Key key) {
+        salt = key.salt;
+        RANDOM.nextBytes(nonce);
+        try {
+            sealed = cipher(Cipher.ENCRYPT_MODE, key.bytes).doFinal(write(editing));
+        } catch (GeneralSecurityException | IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Whether it was sealed with this database key. Takes a moment, see {@link Key#make}. */
+    boolean unseal(byte[] databaseKey) {
+        byte[] key = Vault.stretch(databaseKey, salt);
+        if (open(key) == null) {
+            return false;
+        }
+        found = key;
+        return true;
+    }
+
+    /** Null until {@link #unseal} has found the key. */
+    Editing open() {
+        byte[] key = found;
+        return key == null ? null : open(key);
+    }
+
+    /** It takes the password again. */
+    void close() {
+        byte[] key = found;
+        found = null;
+        if (key != null) {
+            Arrays.fill(key, (byte) 0);
+        }
+    }
+
+    private Editing open(byte[] key) {
+        try {
+            return read(cipher(Cipher.DECRYPT_MODE, key).doFinal(sealed));
+        } catch (GeneralSecurityException | IOException e) {
+            return null;
+        }
+    }
+
+    private Cipher cipher(int mode, byte[] key) throws GeneralSecurityException {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(mode, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
+        return cipher;
+    }
+
+    private static byte[] write(Editing editing) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        write(out, editing.id());
+        out.writeBoolean(editing.isNew());
+        write(out, editing.group());
+        for (Draft draft : List.of(editing.before(), editing.draft())) {
+            write(out, draft.title());
+            write(out, draft.userName());
+            write(out, draft.password());
+            write(out, draft.url());
+            write(out, draft.notes());
+            out.writeInt(draft.extras().size());
+            for (Extra extra : draft.extras()) {
+                write(out, extra.name());
+                write(out, extra.value());
+                out.writeBoolean(extra.hidden());
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    private static void write(DataOutputStream out, String text) throws IOException {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        out.writeInt(bytes.length);
+        out.write(bytes);
+    }
+
+    private static Editing read(byte[] bytes) throws IOException {
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+        return new Editing(text(in), in.readBoolean(), text(in), draft(in), draft(in));
+    }
+
+    private static Draft draft(DataInputStream in) throws IOException {
+        String title = text(in);
+        String userName = text(in);
+        String password = text(in);
+        String url = text(in);
+        String notes = text(in);
+        List<Extra> extras = new ArrayList<>();
+        for (int left = in.readInt(); left > 0; left--) {
+            extras.add(new Extra(text(in), text(in), in.readBoolean()));
+        }
+        return new Draft(title, userName, password, url, notes, extras);
+    }
+
+    private static String text(DataInputStream in) throws IOException {
+        return new String(in.readNBytes(in.readInt()), StandardCharsets.UTF_8);
+    }
+}

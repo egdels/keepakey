@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">KeepAKey</string>
+    <string name="welcome">Choose your KeePass file (.kdbx). The app only reads it and never changes it.</string>
+    <string name="choose_file">Choose file</string>
+    <string name="other_file">Other file</string>
+    <string name="file_date">As of %1$s</string>
+    <string name="password">Password</string>
+    <string name="unlock">Unlock</string>
+    <string name="unlocking">Unlocking…</string>
+    <string name="search">Search</string>
+    <string name="nothing_found">Nothing found</string>
+    <string name="no_entries">This file has no entries</string>
+    <string name="no_title">(no title)</string>
+    <string name="lock">Lock</string>
+    <string name="back">Back</string>
+    <string name="user_name">User name</string>
+    <string name="url">Address</string>
+    <string name="notes">Notes</string>
+    <string name="show">Show</string>
+    <string name="hide">Hide</string>
+    <string name="copy">Copy</string>
+    <string name="copied">Copied. The clipboard is emptied within a minute, whatever it holds then.</string>
+    <string name="error_password">The password does not fit, or the right key file is missing.</string>
+    <string name="error_not_kdbx">This is not a .kdbx file.</string>
+    <string name="error_unsupported">This file uses an encryption the app does not know or that takes too long. The program that made it can change that in the database settings.</string>
+    <string name="error_damaged">The file is incomplete or damaged. If it is being synchronised, wait until that is done, or start it again.</string>
+    <string name="error_memory">Unlocking this file needs more memory than the device allows. The program that made it can lower that in the database settings.</string>
+    <string name="error_file">The file cannot be read. If it is being synchronised, wait a moment. Otherwise please choose it again.</string>
+    <string name="quick">Unlock with fingerprint or face from now on</string>
+    <string name="quick_unlock">Unlock with fingerprint or face</string>
+    <string name="quick_set">Set up unlocking with fingerprint or face</string>
+    <string name="quick_password">Enter password</string>
+    <string name="quick_gone">The fingerprints or faces on this device have changed. Please enter the password, and switch the unlocking below on again if that was you.</string>
+    <string name="quick_changed">The password or key file has changed. Please enter the password.</string>
+    <string name="quick_failed">Fingerprint or face could not be set up.</string>
+    <string name="cancel">Cancel</string>
+    <string name="entries">Entries</string>
+    <string name="entry">Entry</string>
+    <string name="hidden">Hidden</string>
+    <string name="previous_password">Previous password</string>
+    <string name="last_change">Last change: %1$s</string>
+    <string name="old_copy">The file cannot be read right now. These are the entries as last opened here. Last change: %1$s</string>
+    <string name="error_password_or_damaged">The password does not fit, the right key file is missing, or the file is incomplete.</string>
+    <string name="quick_error">That did not work just now. Please enter the password.</string>
+    <string name="key_file">Choose key file</string>
+    <string name="other_key_file">Choose another key file</string>
+    <string name="key_file_set">The app has remembered the key file. Now enter the password. Once that works, delete the file from the phone.</string>
+    <string name="error_key_file">This key file cannot be used.</string>
+</resources>

@@ -1,0 +1,49 @@
+.window {
+    -brand: #2E7D32; -screen: #FAFAF7; -paper: #FFFFFF; -ink: #1B1B1F; -muted: #5F6368;
+    -line: #8A8D91; -error: #B3261E; -note: #E8F1E8; -on-brand: #FFFFFF;
+    -fx-base: #ECECE8; -fx-background: -screen; -fx-control-inner-background: -paper;
+    -fx-accent: -brand; -fx-selection-bar: -brand; -fx-focus-color: -brand;
+    -fx-faint-focus-color: transparent; -fx-default-button: -brand;
+    -fx-font-size: 14px;
+    -fx-background-color: -screen;
+}
+.window:dark {
+    -brand: #81C784; -screen: #141416; -paper: #1E1E21; -ink: #E6E6E9; -muted: #A9ACB1;
+    -line: #7A7D82; -error: #F2B8B5; -note: #22301F; -on-brand: #10240F;
+    -fx-base: #2A2A2E;
+}
+.window .label { -fx-text-fill: -ink; }
+.window .muted { -fx-text-fill: -muted; }
+.window .error { -fx-text-fill: -error; }
+.middle { -fx-text-alignment: center; -fx-alignment: center; }
+.heading { -fx-font-size: 20px; -fx-font-weight: bold; }
+.window .name { -fx-text-fill: -muted; -fx-font-size: 12px; }
+.notice, .copied { -fx-background-color: -note; -fx-background-radius: 6; -fx-padding: 8 12; -fx-max-width: infinity; }
+.locked, .detail { -fx-padding: 24; }
+.side { -fx-padding: 12; -fx-background-color: -screen; }
+
+.button { -fx-background-color: -line, -paper; -fx-background-insets: 0, 1; -fx-background-radius: 6, 5;
+    -fx-text-fill: -ink; -fx-padding: 6 14; }
+.button:hover { -fx-background-color: -line, -note; }
+.button:focused { -fx-background-color: -brand, -paper; -fx-background-insets: -1, 1; }
+.button:default { -fx-background-color: -brand, -brand; -fx-text-fill: -on-brand; -fx-font-weight: bold; }
+.button:default:focused { -fx-background-color: -ink, -brand; -fx-background-insets: -1, 1; }
+.text-field { -fx-padding: 6 8; }
+.text-area { -fx-background-color: -line, -paper; -fx-background-insets: 0, 1; -fx-background-radius: 4, 3; -fx-padding: 1; }
+.text-area:focused { -fx-background-color: -brand, -paper; -fx-background-insets: -1, 1; }
+.text-area .content { -fx-background-color: transparent; }
+.sheet { -fx-padding: 0 10 0 2; }
+.text-input { -fx-prompt-text-fill: -muted; }
+.split-pane > .split-pane-divider { -fx-padding: 0 0.5; -fx-background-color: -line; -fx-opacity: 0.5; }
+
+.scroll-pane, .scroll-pane > .viewport, .split-pane, .text-area .scroll-pane { -fx-background-color: transparent; }
+.scroll-pane { -fx-padding: 0; }
+.list-view { -fx-background-color: -paper; -fx-background-radius: 6; -fx-padding: 4; }
+.list-cell { -fx-background-color: transparent; -fx-background-radius: 5; -fx-padding: 6 10; }
+.list-cell:filled:selected { -fx-background-color: -brand; }
+.window .list-cell:filled:selected .label { -fx-text-fill: -on-brand; }
+
+.veil { -fx-background-color: rgba(0, 0, 0, 0.45); -fx-padding: 20; }
+.card { -fx-background-color: -screen; -fx-background-radius: 10; -fx-padding: 20; }
+/* Behind a dialog: dark already, not grey as well. */
+.main:disabled, .main:disabled *, .veil:disabled, .veil:disabled * { -fx-opacity: 1; }
