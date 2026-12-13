@@ -42,12 +42,19 @@ final class Memory {
         thread.start();
     }
 
+    /**
+     * Only what the app already has is overwritten. Asking the system for more would reach nothing
+     * old, and at the limit others would go without: whatever they were about to do would be lost.
+     */
     private static void wipe(int mine) {
         System.gc();
         Runtime runtime = Runtime.getRuntime();
+        long size = runtime.totalMemory();
         List<byte[]> pieces = new ArrayList<>();
         try {
-            while (mine == turn && runtime.freeMemory() > 2 * PIECE) {
+            while (mine == turn
+                    && runtime.totalMemory() <= size
+                    && runtime.freeMemory() > 2 * PIECE) {
                 pieces.add(new byte[PIECE]); // Java fills it with zeros
             }
         } catch (OutOfMemoryError e) {

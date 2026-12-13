@@ -76,7 +76,8 @@ sourceSets.test.resources.srcDir '../core/src/test/resources'
 test {
     include '**/*Test.class', '**/*Trial.class'
     maxHeapSize = '2g'
-    jvmArgs '--enable-native-access=ALL-UNNAMED'
+    jvmArgs '--enable-native-access=ALL-UNNAMED', '-XX:+UseSerialGC' // as in the app
+    testLogging { exceptionFormat = 'full' }
     // -Ptrial=<folder> also walks through the app's window and puts pictures there.
     if (project.hasProperty('trial')) {
         systemProperty 'trial', project.property('trial')

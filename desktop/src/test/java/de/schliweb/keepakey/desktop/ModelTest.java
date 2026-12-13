@@ -23,6 +23,7 @@ import java.util.Locale;
 import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import javafx.application.Platform;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -129,7 +130,20 @@ public class ModelTest {
     private static <T> T fx(Callable<T> action) throws Exception {
         FutureTask<T> task = new FutureTask<>(action);
         Platform.runLater(task);
-        return task.get(60, TimeUnit.SECONDS);
+        try {
+            return task.get(60, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            StringBuilder threads = new StringBuilder("what every thread is doing:");
+            Thread.getAllStackTraces()
+                    .forEach(
+                            (thread, stack) -> {
+                                threads.append("\n").append(thread);
+                                for (StackTraceElement at : stack) {
+                                    threads.append("\n    ").append(at);
+                                }
+                            });
+            throw new AssertionError(threads.toString(), e);
+        }
     }
 
     /** And waits until it is done. */
