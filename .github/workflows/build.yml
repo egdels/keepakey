@@ -3,6 +3,7 @@
 name: Build
 on:
   push:
+    branches: ['**'] # a tag is tested by the release itself
   pull_request:
   workflow_dispatch:
   schedule: # also without any change: newer versions of Java and the systems may break something

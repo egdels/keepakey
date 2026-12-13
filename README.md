@@ -4,10 +4,9 @@ Opens KeePass databases (`.kdbx`) on Android, Windows, Linux and macOS. No accou
 network access. GPLv3.
 
 - **Android** (9 and newer): finds, shows and copies. It only reads and never changes the file.
-- **Desktop** (Windows, Linux, macOS): also changes entries, the master password and the key file.
+- **Desktop** (Windows, Linux, macOS): also creates databases and changes entries, the master password and the key file.
 
-KDBX 3.1, 4.0 and 4.1 with a password and optionally a key file; no `.kdb`, no Twofish, and no new
-databases. What it protects against and what not is in the
+KDBX 3.1, 4.0 and 4.1 with a password and optionally a key file; no `.kdb`, no Twofish. What it protects against and what not is in the
 [security concept](SECURITY-CONCEPT.md), how to report a hole in [SECURITY.md](SECURITY.md). KeepAKey is an independent project and has nothing to do with the makers of KeePass.
 
 **Please note:** Nobody but the author and an AI has reviewed the code. The desktop app has been tried

@@ -111,6 +111,7 @@ public class App extends Application implements Model.View {
     private boolean isListening = true;
 
     private MenuItem newItem;
+    private MenuItem createItem;
     private MenuItem chooseItem;
     private MenuItem backupItem;
     private MenuItem passwordItem;
@@ -329,6 +330,7 @@ public class App extends Application implements Model.View {
 
     private MenuBar makeMenu() {
         newItem = item("menu.new", "Shortcut+N", model::newEntry);
+        createItem = item("menu.create", null, this::askForNewDatabase);
         chooseItem = item("menu.open", "Shortcut+O", this::chooseFile);
         backupItem = item("menu.backups", null, this::chooseBackup);
         passwordItem = item("menu.password", null, this::askForNewPassword);
@@ -343,6 +345,7 @@ public class App extends Application implements Model.View {
         file.getItems()
                 .addAll(
                         chooseItem,
+                        createItem,
                         backupItem,
                         new SeparatorMenuItem(),
                         passwordItem,
@@ -397,6 +400,7 @@ public class App extends Application implements Model.View {
         editItem.setDisable(!canEdit || !hasEntry);
         trashItem.setDisable(!canEdit || !hasEntry);
         chooseItem.setDisable(!isFree);
+        createItem.setDisable(!isFree);
         backupItem.setDisable(!isFree);
         passwordItem.setDisable(!canEdit);
         keyFileItem.setDisable(!canEdit);
@@ -448,6 +452,32 @@ public class App extends Application implements Model.View {
         Path now = model.path();
         boolean hasPlace = now != null && !model.isBackup();
         choose(pick(text("choose"), hasPlace ? now.getParent() : null, null, "*.kdbx"));
+    }
+
+    private void askForNewDatabase() {
+        Sheet sheet = new Sheet(text("create.title"), busy);
+        sheet.addText(text("key.hint"), "muted");
+        PasswordField fresh = sheet.addPassword(text("create.password"));
+        PasswordField again = sheet.addPassword(text("create.again"));
+        if (model.hasDraft()) {
+            sheet.addText(text("draft.lose.text"), "notice");
+        }
+        sheet.addCancel(text("cancel"), () -> close(sheet));
+        sheet.addDefault(
+                text("create"),
+                () -> {
+                    String problem = problem(fresh.getText(), again.getText());
+                    sheet.setError(problem);
+                    if (problem != null) {
+                        return;
+                    }
+                    File chosen = pick(text("create"), null, text("create.name"), "*.kdbx");
+                    if (chosen != null && sheets().contains(sheet)) { // not locked meanwhile
+                        model.create(
+                                fresh.getText().toCharArray(), chosen.toPath(), sheet::setError);
+                    }
+                });
+        open(sheet);
     }
 
     private void chooseBackup() {
@@ -549,7 +579,7 @@ public class App extends Application implements Model.View {
         if (path == null) {
             box.getChildren().add(Sheet.label(text("choose.hint"), "middle"));
             standard = wide(text("choose"), this::chooseFile);
-            box.getChildren().add(standard);
+            box.getChildren().addAll(standard, wide(text("menu.create"), this::askForNewDatabase));
             return box;
         }
         Label name = Sheet.label(path.getFileName().toString(), "heading", "middle");

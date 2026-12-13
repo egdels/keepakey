@@ -31,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -101,7 +102,7 @@ final class Model {
 
     private Path path;
     private boolean backup;
-    private VaultFile file;
+    VaultFile file;
     private Vault vault;
     private SealedDraft.Key draftKey;
     private boolean usesKeyFile;
@@ -317,6 +318,121 @@ final class Model {
         path = settings.file();
         backup = false;
         view.refresh();
+    }
+
+    /**
+     * Makes a new database and opens it; the one that was open before is locked then. Never over
+     * another file. {@code password} is overwritten.
+     *
+     * @param refused gets what is wrong
+     */
+    void create(char[] password, Path place, Consumer<String> refused) {
+        if (busy) {
+            return;
+        }
+        Memory.use();
+        Path target = withEnding(place.toAbsolutePath().normalize());
+        Typed entered = hold(password);
+        run(
+                () -> {
+                    if (isInBackups(target)) {
+                        throw new Refused(text("create.backups"));
+                    }
+                    String name = target.getFileName().toString();
+                    byte[] key = Vault.key(entered.take(0), null);
+                    boolean isMade = false;
+                    boolean isDone = false;
+                    try {
+                        Vault made =
+                                Vault.create(
+                                        name.substring(0, name.length() - ENDING.length()),
+                                        key,
+                                        Instant.now());
+                        byte[] data;
+                        try {
+                            data = made.encoded();
+                        } finally {
+                            made.forget();
+                        }
+                        try (SeekableByteChannel out = createNew(target)) {
+                            isMade = true;
+                            ByteBuffer left = ByteBuffer.wrap(data);
+                            while (left.hasRemaining()) {
+                                out.write(left);
+                            }
+                        }
+                        VaultFile source = new VaultFile(target, settings.backups());
+                        byte[] there = source.read();
+                        if (!Arrays.equals(there, data)) {
+                            throw new IOException("differs");
+                        }
+                        Opened opened = open(source, there, List.of(key), false, false);
+                        isDone = true;
+                        return opened;
+                    } catch (FileAlreadyExistsException e) {
+                        throw new Refused(text("create.exists"));
+                    } catch (IOException e) {
+                        throw new Refused(text("create.failed"));
+                    } finally {
+                        Arrays.fill(key, (byte) 0);
+                        if (isMade && !isDone) { // without an entry in it
+                            Files.deleteIfExists(target);
+                        }
+                    }
+                },
+                (opened, error) -> {
+                    if (error != null) {
+                        Memory.wipe();
+                        refused.accept(
+                                error instanceof Refused
+                                        ? error.getMessage()
+                                        : text("create.failed"));
+                        view.refresh();
+                        return;
+                    }
+                    lock();
+                    drafts.clear();
+                    path = target;
+                    backup = false;
+                    settings.setFile(target);
+                    settings.setKeyFile(null); // of a former database in this place
+                    show(opened);
+                    view.refresh();
+                    view.info(text("create.done.title"), text("create.done.text"), () -> {});
+                },
+                error -> {
+                    if (error == null) {
+                        view.info(
+                                target.getFileName().toString(), text("create.late"), () -> {});
+                    }
+                });
+    }
+
+    private static final String ENDING = ".kdbx";
+
+    /** Not every system's dialog adds it, and without it the file would not be offered again. */
+    private static Path withEnding(Path place) {
+        String name = place.getFileName().toString();
+        boolean hasEnding = name.toLowerCase(Locale.ROOT).endsWith(ENDING);
+        return hasEnding ? place : place.resolveSibling(name + ENDING);
+    }
+
+    /** Never over another file; only the user may read it, or on Windows whoever may the folder. */
+    private static SeekableByteChannel createNew(Path place) throws IOException {
+        Set<OpenOption> options =
+                Set.of(
+                        StandardOpenOption.CREATE_NEW,
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.SYNC);
+        try {
+            return Files.newByteChannel(
+                    place,
+                    options,
+                    PosixFilePermissions.asFileAttribute(
+                            PosixFilePermissions.fromString("rw-------")));
+        } catch (UnsupportedOperationException e) {
+            return Files.newByteChannel(place, options);
+        }
     }
 
     void chooseKeyFile(Path chosen) {

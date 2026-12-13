@@ -89,6 +89,72 @@ public final class Vault {
         }
     }
 
+    /**
+     * A new database without entries, in memory only.
+     *
+     * @param name what other programs show as its name
+     * @param key see {@link #key(char[], byte[])}
+     */
+    public static Vault create(String name, byte[] key, Instant now) {
+        String stamp = Times.seconds(now.truncatedTo(ChronoUnit.SECONDS));
+        Node meta =
+                new Node(
+                        "Meta",
+                        "",
+                        new Node("Generator", "KeepAKey"),
+                        new Node("DatabaseName", name),
+                        new Node("DatabaseNameChanged", stamp),
+                        new Node("DatabaseDescription"),
+                        new Node("DatabaseDescriptionChanged", stamp),
+                        new Node("DefaultUserName"),
+                        new Node("DefaultUserNameChanged", stamp),
+                        new Node("MaintenanceHistoryDays", "365"),
+                        new Node("MasterKeyChanged", stamp),
+                        new Node("MasterKeyChangeRec", "-1"),
+                        new Node("MasterKeyChangeForce", "-1"),
+                        new Node(
+                                "MemoryProtection",
+                                "",
+                                new Node("ProtectTitle", "False"),
+                                new Node("ProtectUserName", "False"),
+                                new Node("ProtectPassword", "True"),
+                                new Node("ProtectURL", "False"),
+                                new Node("ProtectNotes", "False")),
+                        new Node("RecycleBinEnabled", "True"),
+                        new Node("RecycleBinUUID", NO_ID),
+                        new Node("RecycleBinChanged", stamp),
+                        new Node("EntryTemplatesGroup", NO_ID),
+                        new Node("EntryTemplatesGroupChanged", stamp),
+                        new Node("SettingsChanged", stamp),
+                        new Node("HistoryMaxItems", "10"),
+                        new Node("HistoryMaxSize", "6291456"),
+                        new Node("LastSelectedGroup", NO_ID),
+                        new Node("LastTopVisibleGroup", NO_ID));
+        Node top =
+                new Node(
+                        "Group",
+                        "",
+                        new Node("UUID", newId()),
+                        new Node("Name", name),
+                        new Node("Notes"),
+                        new Node("IconID", "48"),
+                        times(stamp),
+                        new Node("IsExpanded", "True"),
+                        new Node("DefaultAutoTypeSequence"),
+                        new Node("EnableAutoType", "null"),
+                        new Node("EnableSearching", "null"),
+                        new Node("LastTopVisibleEntry", NO_ID));
+        Node root = new Node("KeePassFile", "", meta, new Node("Root", "", top, new Node("DeletedObjects")));
+        Shield shield = new Shield();
+        shield.use();
+        try {
+            return new Vault(
+                    KdbxFile.make(root, shield), shield, Secret.seal(shield, key.clone()));
+        } finally {
+            shield.release(); // the vault holds it from now on
+        }
+    }
+
     /** Reads the bytes of a database; anything else is refused before it fills the memory. */
     public static byte[] load(InputStream in) throws IOException, KdbxException {
         try {

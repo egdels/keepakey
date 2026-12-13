@@ -399,6 +399,33 @@ public class AppTrial {
         lock();
         press(text("backup.back"));
         assertEquals(file, model().path());
+
+        // A new database: never over another file.
+        menu("menu.create");
+        password(text("create.password"), NEW_PASSWORD);
+        password(text("create.again"), "vertippt und lang");
+        press(text("create"));
+        assertTrue(isShown(text("key.differ")));
+        password(text("create.again"), NEW_PASSWORD);
+        picked = file.toFile();
+        press(text("create"));
+        waitUntilIdle();
+        assertTrue(isShown(text("create.exists")));
+        picture("create");
+        picked = file.resolveSibling("Neu.kdbx").toFile();
+        press(text("create"));
+        waitUntilIdle();
+        assertTrue(isShown(text("create.done.title")));
+        picture("created");
+        press(text("ok"));
+        assertEquals(picked.toPath(), model().path());
+        assertTrue(model().entries().isEmpty());
+        press(text("menu.new"));
+        type(text("title"), "Erster Eintrag");
+        press(text("save"));
+        waitUntilIdle();
+        picture("first");
+        assertEquals(1, open(picked.toPath(), NEW_PASSWORD).entries().size());
     }
 
     // ------------------------------------------------------------ hands and eyes

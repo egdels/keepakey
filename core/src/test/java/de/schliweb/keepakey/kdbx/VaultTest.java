@@ -307,6 +307,30 @@ public class VaultTest {
         }
     }
 
+    @Test
+    public void aNewDatabaseIsAStrongOneThatCanBeUsed() throws Exception {
+        Vault made = Vault.create("Neu & <schön>", key(PASSWORD), NOW);
+        Vault vault = again(made);
+        assertTrue(vault.entries().isEmpty());
+        assertEquals(1, vault.groups().size());
+        assertFalse(vault.isWeak() || vault.isOldFormat() || vault.isUnproven());
+        assertFalse(vault.id().isEmpty());
+        assertFalse(vault.id().equals(Vault.create("", key(PASSWORD), NOW).id()));
+        String id = Vault.newId();
+        Draft draft = new Draft("Eins", "ich", Secret.plain("geheim"), "", "", List.of());
+        assertTrue(vault.add(id, draft, vault.groups().get(0).id(), NOW));
+        vault = again(vault);
+        assertEquals("geheim", vault.entries().get(0).password().text());
+        assertTrue(vault.trash(vault.entries().get(0).id(), NOW));
+        vault = again(vault);
+        assertTrue(vault.entries().isEmpty());
+        assertEquals("without the recycle bin", 1, vault.groups().size());
+        KdbxException e =
+                assertThrows(
+                        KdbxException.class, () -> Vault.open(made.encoded(), key("falsch")));
+        assertEquals(KdbxException.Reason.WRONG_PASSWORD, e.reason());
+    }
+
     private static KdbxFile.Variants argon2(boolean id, long mebibytes, long passes) {
         KdbxFile.Variants kdf = new KdbxFile.Variants();
         String name = id ? "9e298b1956db4773b23dfc3ec6f0a1e6" : "ef636ddf8c29444b91f7a9a403e30a0c";

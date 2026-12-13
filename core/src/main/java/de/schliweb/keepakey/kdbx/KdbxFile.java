@@ -162,6 +162,27 @@ final class KdbxFile {
         this.shield = shield;
     }
 
+    /** A new one in the format KDBX 4.0: AES-256, packed, and the key derivation of this app. */
+    static KdbxFile make(Node root, Shield shield) {
+        KdbxFile file = new KdbxFile(shield);
+        file.major = 4;
+        file.version = new byte[] {0, 0, 4, 0};
+        Variants none = new Variants();
+        none.add(0x42, "$UUID", new byte[16]);
+        Fields header = new Fields();
+        header.list.add(new Field(CIPHER, Bytes.fromHex(AES)));
+        header.list.add(new Field(COMPRESSION, Bytes.le32(1)));
+        header.list.add(new Field(SEED, Bytes.random(32)));
+        header.list.add(new Field(IV, Bytes.random(16)));
+        header.list.add(new Field(KDF, modern(none).bytes()));
+        header.end = new byte[] {'\r', '\n', '\r', '\n'}; // as KeePass does
+        file.header = header;
+        file.inner.list.add(new Field(INNER_CIPHER, Bytes.le32(3)));
+        file.inner.list.add(new Field(INNER_KEY, Bytes.random(64)));
+        file.root = root;
+        return file;
+    }
+
     KdbxFile copy() {
         KdbxFile copy = new KdbxFile(shield);
         copy.major = major;

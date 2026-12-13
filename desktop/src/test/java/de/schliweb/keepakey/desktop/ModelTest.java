@@ -1,6 +1,7 @@
 package de.schliweb.keepakey.desktop;
 
 import static de.schliweb.keepakey.desktop.Texts.text;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -13,6 +14,7 @@ import de.schliweb.keepakey.kdbx.Draft;
 import de.schliweb.keepakey.kdbx.Entry;
 import de.schliweb.keepakey.kdbx.Vault;
 import de.schliweb.keepakey.desktop.SealedDraft.Editing;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,6 +39,7 @@ import org.junit.rules.TemporaryFolder;
 /** What happens if others write the same file, or the app locks at the wrong moment. */
 public class ModelTest {
     private static final String PASSWORD = "Prüf-Passwort 1 €";
+    private static final String NEW_PASSWORD = "sechs Wörter vom Würfel";
     private static final String OTHER = "ein anderes Passwort";
 
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
@@ -509,42 +512,36 @@ public class ModelTest {
     /** The server has done it, but the client gets an error and still sees the old name. */
     @Test
     public void aLostAnswerDoesNotCostTheKeyFile() throws Exception {
-        assumeTrue(Files.getFileStore(file).supportsFileAttributeView("posix"));
         System.setProperty("user.home", temporary.getRoot().toString());
-        Path folder = file.getParent();
         Path keyFile = temporary.newFolder("Stick").toPath().resolve("a.keyx");
-        Thread server =
-                new Thread(
-                        () -> {
-                            try {
-                                byte[] fresh = {};
-                                while (fresh.length == 0) {
-                                    try (var all =
-                                            Files.newDirectoryStream(folder, ".keepakey*.tmp")) {
-                                        for (Path one : all) {
-                                            fresh = Files.readAllBytes(one);
-                                        }
-                                    }
-                                }
-                                Files.setPosixFilePermissions(
-                                        folder, PosixFilePermissions.fromString("r-x------"));
-                                Thread.sleep(120);
-                                Files.write(file, fresh);
-                            } catch (Exception e) {
-                                throw new AssertionError(e);
-                            }
-                        });
-        server.start();
-        try {
-            run(() -> model.addKeyFile(PASSWORD.toCharArray(), keyFile, view.said::add));
-        } finally {
-            server.join();
-            Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"));
-        }
+        int[] renamings = {0};
+        model.file.renaming =
+                (from, to) -> {
+                    renamings[0]++;
+                    Files.write(to, Files.readAllBytes(from));
+                    throw new IOException("no answer");
+                };
+        run(() -> model.addKeyFile(PASSWORD.toCharArray(), keyFile, view.said::add));
+        assertEquals("it is noticed that it has arrived", 1, renamings[0]);
         assertTrue("the database needs it", Files.exists(keyFile));
         run(model::lock);
         unlock(PASSWORD);
         assertTrue(view.said.toString(), model.isOpen() && model.usesKeyFile());
+    }
+
+    /** Somebody else's file is there after the failure: the key file may be needed all the same. */
+    @Test
+    public void aKeyFileStaysIfItIsNotClearWhetherItIsNeeded() throws Exception {
+        System.setProperty("user.home", temporary.getRoot().toString());
+        Path keyFile = temporary.newFolder("Stick").toPath().resolve("a.keyx");
+        model.file.renaming =
+                (from, to) -> {
+                    Files.writeString(to, "something else");
+                    throw new IOException("no answer");
+                };
+        run(() -> model.addKeyFile(PASSWORD.toCharArray(), keyFile, view.said::add));
+        assertTrue(Files.exists(keyFile));
+        assertEquals("something else", Files.readString(file));
     }
 
     @Test
@@ -610,5 +607,52 @@ public class ModelTest {
         assertEquals(List.of(text("older.title")), view.said);
         run(view.seen.getLast());
         assertEquals(List.of(text("older.title"), text("weak.title")), view.said);
+    }
+
+    @Test
+    public void aNewDatabaseIsOpenAndCanBeWritten() throws Exception {
+        Path folder = temporary.newFolder("Neu").toPath();
+        Path made = folder.resolve("Meine.kdbx");
+        char[] typed = NEW_PASSWORD.toCharArray();
+        run(() -> model.create(typed, folder.resolve("Meine"), view.said::add));
+        assertEquals(List.of(text("create.done.title")), view.said);
+        assertEquals("no trace of it", "\0".repeat(typed.length), new String(typed));
+        assertEquals(made, model.path());
+        assertTrue(model.isOpen() && model.canEdit() && model.entries().isEmpty());
+        assertFalse(model.usesKeyFile());
+        Draft draft = titled("Eins", "geheim");
+        run(
+                () ->
+                        model.save(
+                                new Editing(
+                                        Vault.newId(),
+                                        true,
+                                        model.groups().getFirst().id(),
+                                        Draft.EMPTY,
+                                        draft)));
+        run(model::lock);
+        unlock(NEW_PASSWORD);
+        assertEquals("geheim", entry(model.entries(), "Eins").password().text());
+        assertEquals("not weak, not older", List.of(text("create.done.title")), view.said);
+        try (var all = Files.list(folder)) {
+            assertEquals(List.of(made), all.toList());
+        }
+    }
+
+    @Test
+    public void aNewDatabaseNeverTakesTheNameOfAnotherFile() throws Exception {
+        byte[] before = Files.readAllBytes(file);
+        run(() -> model.create(NEW_PASSWORD.toCharArray(), file, view.said::add));
+        assertEquals(List.of(text("create.exists")), view.said);
+        assertArrayEquals(before, Files.readAllBytes(file));
+        assertTrue("the open one stays", model.isOpen() && file.equals(model.path()));
+
+        view.said.clear();
+        Path nowhere = file.resolveSibling("fehlt").resolve("a.kdbx");
+        run(() -> model.create(NEW_PASSWORD.toCharArray(), nowhere, view.said::add));
+        Path backups = model.backups().resolve("a.kdbx");
+        run(() -> model.create(NEW_PASSWORD.toCharArray(), backups, view.said::add));
+        assertEquals(List.of(text("create.failed"), text("create.backups")), view.said);
+        assertFalse(Files.exists(backups));
     }
 }

@@ -305,6 +305,19 @@ public final class VaultFile {
         }
     }
 
+    /** The one step whose answer may get lost; the tests put something in its place. */
+    interface Renaming {
+        void rename(Path from, Path to) throws IOException;
+    }
+
+    Renaming renaming =
+            (from, to) ->
+                    Files.move(
+                            from,
+                            to,
+                            StandardCopyOption.ATOMIC_MOVE,
+                            StandardCopyOption.REPLACE_EXISTING);
+
     /**
      * On Windows a virus scanner or a synchronisation may hold the file for a moment. The latter
      * may just have written something new into it, so it is looked at before every attempt.
@@ -321,11 +334,7 @@ public final class VaultFile {
             }
             if (attempt == 0 || there != null) {
                 try {
-                    Files.move(
-                            fresh,
-                            target,
-                            StandardCopyOption.ATOMIC_MOVE,
-                            StandardCopyOption.REPLACE_EXISTING);
+                    renaming.rename(fresh, target);
                     return null;
                 } catch (IOException e) {
                     failure = e;
