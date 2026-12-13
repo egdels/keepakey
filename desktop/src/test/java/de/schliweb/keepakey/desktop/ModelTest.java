@@ -13,6 +13,7 @@ import de.schliweb.keepakey.kdbx.Draft;
 import de.schliweb.keepakey.kdbx.Entry;
 import de.schliweb.keepakey.kdbx.Vault;
 import de.schliweb.keepakey.desktop.SealedDraft.Editing;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -20,6 +21,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Properties;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
@@ -589,9 +591,13 @@ public class ModelTest {
         save();
         run(model::lock);
         Files.write(file, old);
-        Files.writeString(
-                temporary.getRoot().toPath().resolve("App/settings.properties"),
-                "file=" + file + "\n");
+        Properties settings = new Properties(); // it was not said yet that the file is weak
+        settings.setProperty("file", file.toString());
+        try (OutputStream out =
+                Files.newOutputStream(
+                        temporary.getRoot().toPath().resolve("App/settings.properties"))) {
+            settings.store(out, null);
+        }
         fx(
                 () -> {
                     model =

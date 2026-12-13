@@ -33,7 +33,10 @@ public class ProtectionTest {
         Assume.assumeTrue(isWindows());
         Protection.start();
         String script =
-                "$s='[DllImport(\"kernel32\")]public static extern IntPtr OpenProcess(int a,bool b,int c);';"
+                "[int]([Security.Principal.WindowsPrincipal]"
+                    + "[Security.Principal.WindowsIdentity]::GetCurrent())"
+                    + ".IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);"
+                    + "$s='[DllImport(\"kernel32\")]public static extern IntPtr OpenProcess(int a,bool b,int c);';"
                     + "$k=Add-Type -MemberDefinition $s -Name K -Namespace N -PassThru;"
                     + "foreach($a in 0x1000,0x10,0x8,0x40){[int]($k::OpenProcess($a,$false,"
                     + ProcessHandle.current().pid()
@@ -49,8 +52,8 @@ public class ProtectionTest {
         String answer = new String(process.getInputStream().readAllBytes()).replaceAll("\\s+", " ");
         // Asking for little is allowed; reading, writing and copying handles is not.
         // An administrator with the right to debug may do all of it, as on a build server.
-        Assume.assumeFalse("an administrator", answer.trim().equals("1 1 1 1"));
-        assertEquals("1 0 0 0", answer.trim());
+        Assume.assumeFalse("an administrator", answer.startsWith("1 "));
+        assertEquals("0 1 0 0 0", answer.trim());
     }
 
     @Test
