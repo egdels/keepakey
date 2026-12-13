@@ -640,6 +640,19 @@ public class ModelTest {
     }
 
     @Test
+    public void aNewDatabaseHasItsEndingOnce() throws Exception {
+        assertFalse("the dialog may add it", text("create.name").contains("."));
+        for (String name : List.of("a", "b.kdbx", "c.kdbx.kdbx", "d.KDBX.kdbx", "e.2")) {
+            Path folder = temporary.newFolder().toPath();
+            Path chosen = folder.resolve(name);
+            run(() -> model.create(NEW_PASSWORD.toCharArray(), chosen, view.said::add));
+            String stem = name.equals("e.2") ? name : name.substring(0, 1);
+            assertEquals(folder.resolve(stem + ".kdbx"), model.path());
+            assertTrue(Files.exists(model.path()));
+        }
+    }
+
+    @Test
     public void aNewDatabaseNeverTakesTheNameOfAnotherFile() throws Exception {
         byte[] before = Files.readAllBytes(file);
         run(() -> model.create(NEW_PASSWORD.toCharArray(), file, view.said::add));

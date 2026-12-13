@@ -410,11 +410,16 @@ final class Model {
 
     private static final String ENDING = ".kdbx";
 
-    /** Not every system's dialog adds it, and without it the file would not be offered again. */
+    /**
+     * With the ending exactly once: some systems' dialogs do not add it, and the one of macOS adds
+     * it even to a name that has it.
+     */
     private static Path withEnding(Path place) {
         String name = place.getFileName().toString();
-        boolean hasEnding = name.toLowerCase(Locale.ROOT).endsWith(ENDING);
-        return hasEnding ? place : place.resolveSibling(name + ENDING);
+        while (name.toLowerCase(Locale.ROOT).endsWith(ENDING)) {
+            name = name.substring(0, name.length() - ENDING.length());
+        }
+        return place.resolveSibling(name + ENDING);
     }
 
     /** Never over another file; only the user may read it, or on Windows whoever may the folder. */
