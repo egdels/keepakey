@@ -91,7 +91,9 @@ jobs:
           trap 'rm -f "$key"' EXIT
           umask 077
           printf %s "$KEYSTORE_BASE64" | base64 --decode > "$key"
-          signer=$(ls -d "$ANDROID_HOME"/build-tools/*/ | grep -v -e - | sort -V | tail -1)apksigner
+          tools=$ANDROID_HOME/build-tools
+          signer=$tools/$(ls "$tools" | grep -E '^[0-9.]+$' | sort -V | tail -1)/apksigner
+          test -x "$signer"
           for apk in apk/*.apk; do
             "$signer" sign --ks "$key" --ks-key-alias "$SIGNING_KEY_ALIAS" \
               --ks-pass env:SIGNING_STORE_PASSWORD --key-pass env:SIGNING_KEY_PASSWORD "$apk"
