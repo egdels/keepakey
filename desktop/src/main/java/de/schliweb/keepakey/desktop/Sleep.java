@@ -168,6 +168,76 @@ final class Sleep {
                         "CFRunLoopAddSource",
                         FunctionDescriptor.ofVoid(ADDRESS, ADDRESS, ADDRESS))
                 .invokeExact(loop, source, modes);
+        startThread(
+                "screen",
+                () -> {
+                    while (!Thread.currentThread().isInterrupted()) {
+                        try {
+                            sayScreen(isScreenLockedOnMac());
+                        } catch (Throwable e) { // what a method handle may throw
+                            rest(LOOK); // it may work the next time
+                        }
+                        rest(LOOK);
+                    }
+                });
+    }
+
+    /** What the system says of the session the app runs in; an entry that is only there if so. */
+    static boolean isScreenLockedOnMac() throws Throwable {
+        String frameworks = "/System/Library/Frameworks/";
+        SymbolLookup graphics =
+                SymbolLookup.libraryLookup(
+                        frameworks + "CoreGraphics.framework/CoreGraphics", ARENA);
+        SymbolLookup foundation =
+                SymbolLookup.libraryLookup(
+                        frameworks + "CoreFoundation.framework/CoreFoundation", ARENA);
+        MethodHandle release =
+                function(foundation, "CFRelease", FunctionDescriptor.ofVoid(ADDRESS));
+        MemorySegment session =
+                (MemorySegment)
+                        function(
+                                        graphics,
+                                        "CGSessionCopyCurrentDictionary",
+                                        FunctionDescriptor.of(ADDRESS))
+                                .invokeExact();
+        if (session.address() == 0) {
+            return false; // no session with a screen
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment name =
+                    (MemorySegment)
+                            function(
+                                            foundation,
+                                            "CFStringCreateWithCString",
+                                            FunctionDescriptor.of(
+                                                    ADDRESS, ADDRESS, ADDRESS, JAVA_INT))
+                                    .invokeExact(
+                                            MemorySegment.NULL,
+                                            arena.allocateFrom("CGSSessionScreenIsLocked"),
+                                            0x08000100); // UTF-8
+            require(name.address() != 0);
+            MemorySegment value =
+                    (MemorySegment)
+                            function(
+                                            foundation,
+                                            "CFDictionaryGetValue",
+                                            FunctionDescriptor.of(ADDRESS, ADDRESS, ADDRESS))
+                                    .invokeExact(session, name);
+            release.invokeExact(name);
+            if (value.address() == 0) {
+                return false;
+            }
+            byte isLocked =
+                    (byte)
+                            function(
+                                            foundation,
+                                            "CFBooleanGetValue",
+                                            FunctionDescriptor.of(JAVA_BYTE, ADDRESS))
+                                    .invokeExact(value);
+            return isLocked != 0;
+        } finally {
+            release.invokeExact(session);
+        }
     }
 
     /** On the JavaFX thread. The system waits up to 30 seconds. */

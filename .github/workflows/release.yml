@@ -1,5 +1,5 @@
-# A tag such as v1.0.0 makes a release with packages for Android, Windows and Linux; one with a dash,
-# such as v1.0.0-rc1, a pre-release. Started by hand it only builds and signs, to try that out.
+# A tag such as v1.0.0 makes a release with packages for Android, Windows, Linux and macOS; one with
+# a dash, such as v1.0.0-rc1, a pre-release. Started by hand it only builds and signs, to try that out.
 #
 # The signing key is only in the job "sign", which runs nothing from the project or its build tools.
 # It belongs to the environment "release", which only main and tags may use, after being asked; see
@@ -33,7 +33,7 @@ jobs:
     needs: version
     strategy:
       matrix:
-        os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm]
+        os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +50,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y fakeroot xvfb libgtk-3-0
       - if: runner.os == 'Linux'
         run: xvfb-run -a ./gradlew :core:build :desktop:build :desktop:installer
-      - if: runner.os == 'Windows'
+      - if: runner.os != 'Linux'
         run: ./gradlew :core:build :desktop:build :desktop:installer
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

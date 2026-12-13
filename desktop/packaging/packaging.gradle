@@ -124,6 +124,8 @@ def register = { String name, String type, String folder ->
         inputs.dir('packaging')
         def out = layout.buildDirectory.dir(folder)
         outputs.dir(out)
+        def version = project.version.toString()
+        def arch = System.getProperty('os.arch') == 'aarch64' ? 'arm64' : 'x86_64'
         def options = [
             '--name', 'KeepAKey',
             '--app-version', project.version.toString(),
@@ -154,6 +156,13 @@ def register = { String name, String type, String folder ->
             execute.run(["${jdk.get()}/bin/jpackage$exe".toString(), '--type', type,
                          '--runtime-image', runtime.get().outputs.files.singleFile.toString(),
                          '--dest', out.get().toString()] + options)
+            if (type == 'dmg') { // there is one for each processor, and jpackage names both the same
+                def made = out.get().file("KeepAKey-${version}.dmg").asFile
+                def named = out.get().file("KeepAKey-${version}-macos-${arch}.dmg").asFile
+                if (!made.renameTo(named)) {
+                    throw new GradleException("Cannot rename $made")
+                }
+            }
         }
     }
 }

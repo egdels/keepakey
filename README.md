@@ -1,17 +1,17 @@
 # KeepAKey
 
-Opens KeePass databases (`.kdbx`) on Android, Windows and Linux. No account, no cloud, no network
-access. GPLv3.
+Opens KeePass databases (`.kdbx`) on Android, Windows, Linux and macOS. No account, no cloud, no
+network access. GPLv3.
 
 - **Android** (9 and newer): finds, shows and copies. It only reads and never changes the file.
-- **Desktop** (Windows, Linux): also changes entries, the master password and the key file.
+- **Desktop** (Windows, Linux, macOS): also changes entries, the master password and the key file.
 
 KDBX 3.1, 4.0 and 4.1 with a password and optionally a key file; no `.kdb`, no Twofish, and no new
 databases. What it protects against and what not is in the
 [security concept](SECURITY-CONCEPT.md), how to report a hole in [SECURITY.md](SECURITY.md). KeepAKey is an independent project and has nothing to do with the makers of KeePass.
 
 **Please note:** Nobody but the author and an AI has reviewed the code. The desktop app has been tried
-on Linux, but not yet on a real Windows computer. Keep a copy of your database.
+on Linux and macOS, and on Windows in a virtual machine only. Keep a copy of your database.
 
 **New versions:** the apps never use the network, so they cannot tell you about one. On
 [GitHub](https://github.com/egdels/keepakey) choose Watch, Custom, Releases to get a message. The version
@@ -83,20 +83,20 @@ knows only what it has seen itself on this computer. A file that suddenly opens 
 only shown until you say that you removed it.
 
 Backups are only for viewing in the app. To go back to one, copy it over the database yourself. They
-and the settings (which database, where the key file is) are in `%LOCALAPPDATA%\Schliweb\KeepAKey` on Windows
-and in `~/.local/share/keepakey` on Linux.
+and the settings (which database, where the key file is) are in `%LOCALAPPDATA%\Schliweb\KeepAKey` on Windows,
+in `~/.local/share/keepakey` on Linux and in `~/Library/Application Support/KeepAKey` on macOS.
 
 How it protects:
 
 - Locks after 5 min without input, and when the computer wakes up: before the first key or movement
   has any effect. If something is being written at that moment, right after it; before sleep as soon as the
   new file is encrypted, and the writing goes on without the key.
-- Locks within seconds when the system's screen is locked (Windows; on Linux GNOME and KDE), on Windows
+- Locks within seconds when the system's screen is locked (Windows, macOS; on Linux GNOME and KDE), on Windows
   also when the screen goes off or the lid is closed.
 - What was being typed is kept encrypted in memory until the unlocking, with a key made by Argon2id with
   64 MiB and 3 passes; quitting asks first.
 - A copied value is cleared after 30 s and on quitting, and marked so that the clipboard histories of
-  Windows and KDE leave it out. Text that is selected and copied goes the same way.
+  Windows and KDE, and many programs of that kind on macOS, leave it out. Text that is selected and copied goes the same way.
 - If a file has an older protection (KDBX 3.1, or less than 64 MiB and 3 passes of Argon2), the app says so
   once and offers to convert it to KDBX 4 with Argon2id. A new master password or key file does the same.
   Stronger settings are never lowered. Old copies of the file still open with the old
@@ -110,7 +110,7 @@ How it protects:
 - The free memory is overwritten some seconds after unlocking, saving and locking, and after something
   hidden was shown or copied, so that what Java has let go of is really gone.
 - Java's door for debuggers is shut, and JavaFX' system libraries are part of the app instead of being
-  unpacked into the user's home. A crash writes no memory to disk. Linux is also asked to keep
+  unpacked into the user's home. A crash writes no memory to disk. Linux and macOS are also asked to keep
   debuggers out, and on Windows other programs of the same user may not read the app's memory.
 - A file whose key derivation would take hours, or more memory than sensible, is refused, and
   unlocking can be cancelled.
@@ -182,7 +182,7 @@ desktop app is built.
     ./gradlew :desktop:run                 starts the desktop app
     ./gradlew :desktop:build               tests; with -Ptrial=<folder> also a walk through the window
     ./gradlew :desktop:appImage            desktop/build/app, runs where it is
-    ./gradlew :desktop:installer           desktop/build/installer: .msi (WiX Toolset) or .deb (fakeroot)
+    ./gradlew :desktop:installer           desktop/build/installer: .msi (WiX Toolset), .deb (fakeroot) or .dmg
 
 **Android.** The file for signing stands outside the project and holds `storeFile`, `storePassword`,
 `keyAlias` and `keyPassword`; without it the package is not signed. Android's XML parser and ciphers
@@ -194,16 +194,16 @@ are not those of the JDK, so the core's tests also run there. In an emulator:
 Never use a debug build with real passwords: every computer the phone trusts for debugging can read
 the app's memory there. `-PallowScreenshots` allows screenshots in it.
 
-**Releases.** Pushing a tag such as `v1.0.0` builds the packages for Android, Windows and Linux and puts
-them on GitHub, see `.github/workflows/release.yml`; `v1.0.0-rc1` makes a pre-release. The key for
+**Releases.** Pushing a tag such as `v1.0.0` builds the packages for Android, Windows, Linux and macOS and
+puts them on GitHub, see `.github/workflows/release.yml`; `v1.0.0-rc1` makes a pre-release. The key for
 signing the Android app is in the environment `release` and never in the same job as the build. Only what
 is on `main` gets signed, and only with the certificate in `app/certificate.sha256`.
 
 **Desktop.** Packages are made only for the system and processor the build runs on, and bring their own
 small Java: the one of the JDK, so one older than the recorded version is refused. That version is in
 `desktop/packaging/packaging.gradle`; raise it with every release. The packages are not signed, so
-Windows warns at the first start. The app can also be built and started on macOS, but there is no
-package to download.
+Windows warns at the first start, and macOS refuses it until you allow the app in System Settings,
+Privacy & Security, with "Open Anyway". Compare the checksum before.
 
 **Checksums.** Every library and tool that Gradle downloads has to have the checksum in
 `gradle/verification-metadata.xml`. That does not cover the JDK (on GitHub its signature is checked), the

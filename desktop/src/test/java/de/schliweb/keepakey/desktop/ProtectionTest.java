@@ -62,6 +62,13 @@ public class ProtectionTest {
         Sleep.isScreenLockedOnWindows(); // throws if the system refuses
     }
 
+    @Test
+    public void macOsSaysWhetherTheScreenIsLocked() throws Throwable {
+        Assume.assumeTrue(
+                System.getProperty("os.name").toLowerCase(Locale.ROOT).startsWith("mac"));
+        Sleep.isScreenLockedOnMac(); // throws if a function is missing
+    }
+
     private static boolean isWindows() {
         return System.getProperty("os.name").toLowerCase(Locale.ROOT).startsWith("win");
     }
