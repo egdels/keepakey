@@ -11,6 +11,7 @@ import java.util.Base64;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import javax.xml.parsers.ParserConfigurationException;
 import javax.xml.parsers.SAXParser;
@@ -32,8 +33,11 @@ final class Node {
     final List<Node> children = new ArrayList<>();
     String text;
 
-    /** The content of a protected value, decrypted; {@link #text} is then empty. */
-    byte[] secret;
+    /**
+     * The content of everything secret, also of passwords and attachments the file itself does not
+     * protect; {@link #text} is then empty.
+     */
+    Secret secret;
 
     Node(String name, String text, Node... children) {
         this.name = name;
@@ -72,7 +76,25 @@ final class Node {
     }
 
     String content() {
-        return secret == null ? text : new String(secret, StandardCharsets.UTF_8);
+        return secret == null ? text : secret.text();
+    }
+
+    /** A child's content, without decrypting it. */
+    Secret secret(String name) {
+        Node child = child(name);
+        return child == null || child.secret == null ? Secret.plain(text(name)) : child.secret;
+    }
+
+    /** Whether the file protects the content, or is to do so. */
+    boolean isProtected() {
+        return "true".equalsIgnoreCase(attributes.get("Protected"));
+    }
+
+    void seal(Shield shield) {
+        if (secret == null && !text.isEmpty()) {
+            secret = Secret.seal(shield, text);
+            text = "";
+        }
     }
 
     /** Sets a child's text, adding the child at the end if there is none. */
@@ -89,7 +111,7 @@ final class Node {
         if (!name.equals(other.name)
                 || !text.equals(other.text)
                 || !attributes.equals(other.attributes)
-                || !Arrays.equals(secret, other.secret)
+                || !Objects.equals(secret, other.secret)
                 || children.size() != other.children.size()) {
             return false;
         }
@@ -109,8 +131,9 @@ final class Node {
     private static final List<String> NO_LIMITS =
             List.of("maxGeneralEntitySizeLimit", "totalEntitySizeLimit");
 
-    static Node parse(byte[] xml, int offset, StreamCipher cipher) throws KdbxException {
-        Parser parser = new Parser(cipher);
+    static Node parse(byte[] xml, int offset, StreamCipher cipher, Shield shield)
+            throws KdbxException {
+        Parser parser = new Parser(cipher, shield);
         try {
             SAXParser sax = SAXParserFactory.newInstance().newSAXParser();
             sax.getXMLReader().setProperty(LEXICAL_HANDLER, parser);
@@ -145,12 +168,14 @@ final class Node {
 
     private static final class Parser extends DefaultHandler2 {
         private final StreamCipher cipher;
+        private final Shield shield;
         private final Deque<Node> open = new ArrayDeque<>();
         private final Deque<StringBuilder> texts = new ArrayDeque<>();
         private Node root;
 
-        Parser(StreamCipher cipher) {
+        Parser(StreamCipher cipher, Shield shield) {
             this.cipher = cipher;
+            this.shield = shield;
         }
 
         /**
@@ -181,16 +206,29 @@ final class Node {
         public void endElement(String uri, String localName, String name) {
             Node node = open.pop();
             String text = texts.pop().toString();
-            if ("true".equalsIgnoreCase(node.attributes.get("Protected"))) {
+            if (node.isProtected()) {
                 // The cipher runs through all protected values in the order of the document.
-                node.secret = cipher.apply(Base64.getMimeDecoder().decode(text));
+                node.secret = Secret.seal(shield, cipher.apply(Base64.getMimeDecoder().decode(text)));
             } else if (node.children.isEmpty()) {
                 node.text = text; // otherwise it is the indentation between the children
             }
+            sealUnprotected(node);
             if (open.isEmpty()) {
                 root = node;
             } else {
                 open.element().children.add(node);
+            }
+        }
+
+        /** A program may have written a password without protection. */
+        private void sealUnprotected(Node node) {
+            Node value = node.child("Value");
+            if (node.name.equals("Binary")) {
+                (value == null ? node : value).seal(shield);
+            } else if (value != null
+                    && node.name.equals("String")
+                    && node.text("Key").equals("Password")) {
+                value.seal(shield);
             }
         }
 
@@ -215,10 +253,14 @@ final class Node {
         attributes.forEach(
                 (key, value) ->
                         out.append(' ').append(key).append("=\"").append(escape(value)).append('"'));
-        String content =
-                secret == null
-                        ? escape(text)
-                        : Base64.getEncoder().encodeToString(cipher.apply(secret));
+        String content;
+        if (secret != null && isProtected()) {
+            byte[] clear = secret.bytes();
+            content = Base64.getEncoder().encodeToString(cipher.apply(clear));
+            Arrays.fill(clear, (byte) 0);
+        } else {
+            content = escape(content());
+        }
         if (content.isEmpty() && children.isEmpty()) {
             out.append("/>");
             return;

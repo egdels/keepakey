@@ -9,7 +9,7 @@ import java.util.function.Function;
 public record Draft(
         String title,
         String userName,
-        String password,
+        Secret password,
         String url,
         String notes,
         List<Extra> extras) {
@@ -18,6 +18,25 @@ public record Draft(
 
     public Draft {
         extras = List.copyOf(extras);
+    }
+
+    public Draft(
+            String title,
+            String userName,
+            String password,
+            String url,
+            String notes,
+            List<Extra> extras) {
+        this(title, userName, Secret.plain(password), url, notes, extras);
+    }
+
+    /** One that can still be read after its database is gone. */
+    public Draft plain() {
+        List<Extra> plain = new ArrayList<>();
+        for (Extra extra : extras) {
+            plain.add(new Extra(extra.name(), extra.value().text(), extra.hidden()));
+        }
+        return new Draft(title, userName, password.text(), url, notes, plain);
     }
 
     @Override
@@ -40,10 +59,10 @@ public record Draft(
     public static Merged merge(Draft before, Draft typed, Draft theirs) {
         List<String> conflicts = new ArrayList<>();
         class Fields {
-            String merge(String name, Function<Draft, String> field) {
-                String old = field.apply(before);
-                String mine = field.apply(typed);
-                String other = field.apply(theirs);
+            <T> T merge(String name, Function<Draft, T> field) {
+                T old = field.apply(before);
+                T mine = field.apply(typed);
+                T other = field.apply(theirs);
                 if (mine.equals(old)) {
                     return other;
                 }
@@ -56,7 +75,7 @@ public record Draft(
         Fields fields = new Fields();
         String title = fields.merge("Title", Draft::title);
         String userName = fields.merge("UserName", Draft::userName);
-        String password = fields.merge("Password", Draft::password);
+        Secret password = fields.merge("Password", Draft::password);
         String url = fields.merge("URL", Draft::url);
         String notes = fields.merge("Notes", Draft::notes);
 

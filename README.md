@@ -41,7 +41,8 @@ on Linux, but not yet on a real Windows computer. Keep a copy of your database.
 - A key file is chosen once, when the password alone does not open the database. The app then keeps
   its key encrypted, with a key in the security hardware, and the file should be deleted from the
   phone. It must never be synchronised together with the database.
-- While unlocked, the entries are in the app's memory, and Java cannot wipe texts reliably.
+- While unlocked, passwords, hidden fields and attachments are in the app's memory only encrypted (see
+  "In memory"). Titles, user names, addresses and notes are readable there.
 
 ## Desktop
 
@@ -76,8 +77,12 @@ How it protects:
 - A new master password or key file also brings the file to KDBX 4 with Argon2id if it had an older
   protection. The app says once if a file has one. Old copies of the file still open with the old
   password. Only the key file's **place** is remembered, so it has to be there for every unlocking.
-- Some seconds after locking, the free memory has been overwritten, so that passwords that were shown
-  or edited are gone from Java's memory.
+- Locks before the computer sleeps or hibernates, and empties the clipboard: the system tells the app
+  and waits a moment. On Linux that takes systemd.
+- The key for what is encrypted in memory lies where the system does not write it to disk when memory
+  is short.
+- The free memory is overwritten some seconds after unlocking, saving and locking, and after something
+  hidden was shown or copied, so that what Java has let go of is really gone.
 - Java's door for debuggers is shut, and JavaFX' system libraries are part of the app instead of being
   unpacked into the user's home. A crash writes no memory to disk. Linux is also asked to keep
   debuggers out.
@@ -91,8 +96,23 @@ What it cannot do:
   the keyboard as well. They can also change the app's surroundings, e.g. start it with other Java
   options (`_JAVA_OPTIONS`) that open the door for debuggers again. A computer with a hostile program on
   it is no place for a password database.
-- While it is unlocked, passwords are in memory, and the system may write memory to disk when it is
-  short or the computer hibernates. An encrypted disk helps.
+- The password or entry you are looking at, editing or copying at that moment is readable in memory, and
+  so are titles, user names, addresses and notes of all entries while unlocked. If memory is short, the
+  system may write them to disk. Secrets belong in hidden fields, not in notes; an encrypted disk helps
+  against the rest.
+- If the computer goes to sleep too suddenly for the app to lock, e.g. with an empty battery, the key
+  for what is encrypted in memory may be written to disk with everything else.
+
+## In memory
+
+Unlocking does not turn the database into readable passwords. Each password, also former ones and those
+the file itself does not protect, each hidden field, each attachment and the database's own key is
+encrypted again with ChaCha20 and a random key that exists only until the locking. One is decrypted only
+to be shown, copied, edited, compared or written. The random key lies outside of the memory Java moves
+around, so there is one copy of it, and locking overwrites that one.
+
+While a file is read or written, parts of it pass through Java's memory. The app overwrites what it can
+at once; on the desktop the rest follows with the free memory.
 
 ## Synchronising
 

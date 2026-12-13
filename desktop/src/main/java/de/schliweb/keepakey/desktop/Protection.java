@@ -10,11 +10,12 @@ import java.lang.foreign.Linker;
 import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.SymbolLookup;
+import java.nio.ByteBuffer;
 import java.util.Locale;
 
 /**
- * What Linux and macOS offer against other programs of the same user. If something of it does not
- * work, the app goes on without.
+ * What the systems offer against other programs of the same user, and against memory being written
+ * to disk. If something of it does not work, the app goes on without.
  */
 @SuppressWarnings("restricted") // only functions of the system, with their documented signatures
 final class Protection {
@@ -23,9 +24,44 @@ final class Protection {
     private static final boolean IS_LINUX = OS.startsWith("linux");
     private static final Linker LINKER = Linker.nativeLinker();
 
+    /** The largest one among the systems; others have smaller ones. */
+    private static final int PAGE = 1 << 14;
+
     private static boolean keyboardIsPrivate;
 
     private Protection() {}
+
+    /** A page that stays in memory when the system writes others to disk because it is short. */
+    static ByteBuffer lockedPage() {
+        MemorySegment page = Arena.global().allocate(PAGE, PAGE);
+        lock(page);
+        return page.asByteBuffer();
+    }
+
+    /** Returns false if the system does not allow it. */
+    static boolean lock(MemorySegment page) {
+        try {
+            if (IS_MAC || IS_LINUX) {
+                int error =
+                        (int)
+                                LINKER.downcallHandle(
+                                                LINKER.defaultLookup().findOrThrow("mlock"),
+                                                FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG))
+                                        .invokeExact(page, page.byteSize());
+                return error == 0;
+            }
+            int isLocked =
+                    (int)
+                            LINKER.downcallHandle(
+                                            SymbolLookup.libraryLookup("kernel32", Arena.global())
+                                                    .findOrThrow("VirtualLock"),
+                                            FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_LONG))
+                                    .invokeExact(page, page.byteSize());
+            return isLocked != 0;
+        } catch (Throwable e) { // what a method handle may throw
+            return false;
+        }
+    }
 
     /** No debugger looks into the memory, and a crash does not write it to disk. */
     static void start() {

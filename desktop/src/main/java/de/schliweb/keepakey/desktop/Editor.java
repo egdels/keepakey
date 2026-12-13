@@ -42,7 +42,7 @@ final class Editor {
         Draft draft = start.draft();
         title = new Field(text("title"), draft.title(), Lines.ONE, false);
         userName = new Field(text("userName"), draft.userName(), Lines.ONE, false);
-        password = new Field(text("password"), draft.password(), Lines.ONE, true);
+        password = new Field(text("password"), draft.password().text(), Lines.ONE, true);
         url = new Field(text("url"), draft.url(), Lines.ONE, false);
         notes = new Field(text("notes"), draft.notes(), Lines.MANY, false);
         if (notice != null) {
@@ -93,7 +93,11 @@ final class Editor {
 
     private Row addRow(Extra extra) {
         Field name = new Field(text("field.name"), extra.name(), Lines.ONE, false);
-        Field value = new Field(text("field.value"), extra.value(), Lines.AS_NEEDED, extra.hidden());
+        Field value = new Field(
+                        text("field.value"),
+                        extra.value().text(),
+                        Lines.AS_NEEDED,
+                        extra.hidden());
         CheckBox hidden = new CheckBox(text("hidden"));
         hidden.setSelected(extra.hidden());
         hidden.setMinWidth(Region.USE_PREF_SIZE);

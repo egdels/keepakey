@@ -53,18 +53,34 @@ public final class Vault {
     private static final int MAX_SIZE = 200 << 20;
 
     private final KdbxFile file;
-    private byte[] key;
 
-    private Vault(KdbxFile file, byte[] key) {
+    /** Shared with the copies, until the last one is forgotten. */
+    private final Shield shield;
+
+    /** Null once forgotten. */
+    private volatile Secret key;
+
+    private boolean isForgotten;
+
+    private Vault(KdbxFile file, Shield shield, Secret key) {
         this.file = file;
+        this.shield = shield;
         this.key = key;
+        shield.use();
     }
 
     /** See {@link #key(char[], byte[])}. */
     public static Vault open(byte[] data, byte[] key) throws KdbxException {
-        Vault vault = new Vault(KdbxFile.read(data, key), key.clone());
-        vault.separateDoubles();
-        return vault;
+        Shield shield = new Shield();
+        shield.use();
+        try {
+            KdbxFile file = KdbxFile.read(data, key, shield);
+            Vault vault = new Vault(file, shield, Secret.seal(shield, key.clone()));
+            vault.separateDoubles();
+            return vault;
+        } finally {
+            shield.release(); // the vault holds it from now on
+        }
     }
 
     /** Reads the bytes of a database; anything else is refused before it fills the memory. */
@@ -93,12 +109,38 @@ public final class Vault {
     }
 
     public Vault copy() {
-        return new Vault(file.copy(), key.clone());
+        return new Vault(file.copy(), shield, key);
     }
 
-    /** Overwrites the key; after that the vault cannot be written any more. */
-    public void forget() {
-        Arrays.fill(key, (byte) 0);
+    /**
+     * After that nothing secret can be read any more, neither here nor in the entries that came from
+     * here, unless there is still a copy.
+     */
+    public synchronized void forget() {
+        key = null;
+        if (!isForgotten) {
+            isForgotten = true;
+            shield.release();
+        }
+    }
+
+    /** For looking only: after that the vault cannot be written or copied any more. */
+    public void forgetKey() {
+        key = null;
+    }
+
+    /** The key the database was opened with: a copy, to be overwritten after use. */
+    public byte[] key() {
+        Secret known = key;
+        if (known == null) {
+            throw new IllegalStateException("locked");
+        }
+        return known.bytes();
+    }
+
+    /** For something else that is to stay in memory as long as this. It is overwritten. */
+    public Secret seal(byte[] clear) {
+        return Secret.seal(shield, clear);
     }
 
     /**
@@ -168,12 +210,14 @@ public final class Vault {
 
     /** The file to write. It has been read back and compared with what was meant. */
     public byte[] encoded() throws KdbxException {
-        byte[] bytes = file.encoded(key);
+        byte[] key = key();
+        byte[] bytes;
         KdbxFile again;
         try {
-            again = KdbxFile.read(bytes, key);
-        } catch (KdbxException e) {
-            throw new KdbxException(Reason.VERIFICATION, "cannot be read back", e);
+            bytes = file.encoded(key);
+            again = readAgain(bytes, key);
+        } finally {
+            Arrays.fill(key, (byte) 0);
         }
         if (!again.holdsTheSame(file)) {
             throw new KdbxException(Reason.VERIFICATION, "is not the same");
@@ -181,9 +225,25 @@ public final class Vault {
         return bytes;
     }
 
+    private KdbxFile readAgain(byte[] bytes, byte[] key) throws KdbxException {
+        try {
+            return KdbxFile.read(bytes, key, shield);
+        } catch (KdbxException e) {
+            throw new KdbxException(Reason.VERIFICATION, "cannot be read back", e);
+        }
+    }
+
     /** Whether this is the key the database was opened with. */
     public boolean isKey(byte[] other) {
-        return MessageDigest.isEqual(key, other);
+        if (key == null) {
+            return false;
+        }
+        byte[] mine = key();
+        try {
+            return MessageDigest.isEqual(mine, other);
+        } finally {
+            Arrays.fill(mine, (byte) 0);
+        }
     }
 
     /** Whether a new key also brings the file to the format KDBX 4. */
@@ -218,8 +278,7 @@ public final class Vault {
                 || !isSame(dates, datesBeforeNow)) {
             throw new KdbxException(Reason.VERIFICATION, "conversion");
         }
-        forget();
-        this.key = key.clone();
+        this.key = Secret.seal(shield, key.clone());
     }
 
     /** Strange dates, which the new format could not hold, have become today's. */
@@ -380,6 +439,13 @@ public final class Vault {
         return times == null ? null : Times.parse(times.text("LastModificationTime"));
     }
 
+    /** Only what holds a link is decrypted to a text for that. */
+    private Secret follow(Secret secret, Map<String, Node> byId) {
+        return secret.contains("{REF:")
+                ? Secret.seal(shield, follow(secret.text(), byId))
+                : secret;
+    }
+
     private static String follow(String text, Map<String, Node> byId) {
         Matcher matcher = REFERENCE.matcher(text);
         StringBuilder result = new StringBuilder();
@@ -403,12 +469,21 @@ public final class Vault {
         return "";
     }
 
-    private static String previousPassword(Node entry) {
+    private static Secret password(Node entry) {
+        for (Node node : entry.children) {
+            if (node.name.equals("String") && node.text("Key").equals("Password")) {
+                return node.secret("Value");
+            }
+        }
+        return Secret.plain("");
+    }
+
+    private static Secret previousPassword(Node entry) {
         Node history = entry.child("History");
-        String now = value(entry, "Password");
-        String previous = "";
+        Secret now = password(entry);
+        Secret previous = Secret.plain("");
         for (Node old : history == null ? List.<Node>of() : history.children) { // oldest first
-            String before = value(old, "Password");
+            Secret before = password(old);
             if (!before.isEmpty() && !before.equals(now)) {
                 previous = before;
             }
@@ -421,14 +496,14 @@ public final class Vault {
         for (Node node : entry.children) {
             if (node.name.equals("String") && !STANDARD.contains(node.text("Key"))) {
                 Node value = node.child("Value");
-                boolean hidden = value != null && value.secret != null;
-                extras.add(new Extra(node.text("Key"), node.text("Value"), hidden));
+                boolean hidden = value != null && value.isProtected();
+                extras.add(new Extra(node.text("Key"), node.secret("Value"), hidden));
             }
         }
         return new Draft(
                 value(entry, "Title"),
                 value(entry, "UserName"),
-                value(entry, "Password"),
+                password(entry),
                 value(entry, "URL"),
                 value(entry, "Notes"),
                 extras);
@@ -662,7 +737,7 @@ public final class Vault {
                 Node value = node.child("Value");
                 // Known fields stay protected or not as they were; for the user's own, the user
                 // decides.
-                hidden = isStandard ? value != null && value.secret != null : hidden;
+                hidden = isStandard ? value != null && value.isProtected() : hidden;
             }
             setValue(node, field.value(), hidden);
             entry.children.add(at++, node);
@@ -678,7 +753,7 @@ public final class Vault {
         return entry.children.indexOf(entry.child("Times")) + 1;
     }
 
-    private static void setValue(Node field, String text, boolean hidden) {
+    private void setValue(Node field, Secret content, boolean hidden) {
         Node value = field.child("Value");
         if (value == null) {
             value = new Node("Value");
@@ -686,12 +761,15 @@ public final class Vault {
         }
         if (hidden) {
             value.attributes.put("Protected", "True");
-            value.secret = text.getBytes(StandardCharsets.UTF_8);
+            value.secret = Secret.seal(shield, content.bytes());
             value.text = "";
-        } else {
-            value.attributes.remove("Protected");
-            value.secret = null;
-            value.text = Node.clean(text);
+            return;
+        }
+        value.attributes.remove("Protected");
+        value.secret = null;
+        value.text = Node.clean(content.text());
+        if (field.text("Key").equals("Password")) {
+            value.seal(shield);
         }
     }
 

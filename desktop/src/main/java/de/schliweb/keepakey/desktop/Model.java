@@ -87,7 +87,6 @@ final class Model {
     private boolean backup;
     private VaultFile file;
     private Vault vault;
-    private byte[] key;
     private SealedDraft.Key draftKey;
     private boolean usesKeyFile;
     private List<Entry> entries = List.of();
@@ -299,13 +298,10 @@ final class Model {
             VaultFile file,
             Vault vault,
             List<Entry> entries,
-            byte[] key,
             boolean withKeyFile,
             SealedDraft.Key draftKey) {
         void forget() {
             vault.forget();
-            Arrays.fill(key, (byte) 0);
-            draftKey.forget();
         }
     }
 
@@ -339,7 +335,9 @@ final class Model {
                     keys.add(Vault.key(password, null));
                     try {
                         Opened opened = open(from, keys, second != null, isBackup);
-                        unseal(waiting, List.of(opened.key));
+                        byte[] right = opened.vault.key();
+                        unseal(waiting, List.of(right));
+                        Arrays.fill(right, (byte) 0);
                         return opened;
                     } catch (KdbxException e) {
                         // The password may be the former one, which still opens a draft.
@@ -386,10 +384,12 @@ final class Model {
         byte[] data = source.read();
         KdbxException first = null;
         for (byte[] one : keys) {
+            Vault opened = null;
+            boolean isDone = false;
             try {
-                Vault opened = Vault.open(data, one);
+                opened = Vault.open(data, one);
                 List<Entry> found = opened.entries();
-                SealedDraft.Key forDrafts = SealedDraft.Key.make(one);
+                SealedDraft.Key forDrafts = SealedDraft.Key.make(one, opened);
                 if (!isBackup) {
                     try {
                         // So that the last known state is at hand if an older file takes its place.
@@ -399,12 +399,17 @@ final class Model {
                     }
                 }
                 boolean withKeyFile = firstIsWithKeyFile && one == keys.getFirst();
-                return new Opened(source, opened, found, one.clone(), withKeyFile, forDrafts);
+                isDone = true;
+                return new Opened(source, opened, found, withKeyFile, forDrafts);
             } catch (KdbxException e) {
                 // If none fits, the first one's answer counts.
                 first = first == null ? e : first;
                 if (!isWrongKey(e)) {
                     break;
+                }
+            } finally {
+                if (!isDone && opened != null) {
+                    opened.forget();
                 }
             }
         }
@@ -435,9 +440,7 @@ final class Model {
     }
 
     private void show(Opened opened) {
-        forgetKeys();
         file = opened.file;
-        key = opened.key;
         usesKeyFile = opened.withKeyFile;
         draftKey = opened.draftKey;
         show(opened.vault, opened.entries);
@@ -461,6 +464,7 @@ final class Model {
         }
         vault = now;
         entries = found;
+        Memory.wipe(); // reading and writing leave a lot behind
     }
 
     private void sayWeak() {
@@ -473,17 +477,6 @@ final class Model {
         if (isWeak && !settings.toldWeak()) {
             view.info(text("weak.title"), text("weak.text"), settings::setToldWeak);
         }
-    }
-
-    private void forgetKeys() {
-        if (key != null) {
-            Arrays.fill(key, (byte) 0);
-        }
-        if (draftKey != null) {
-            draftKey.forget();
-        }
-        key = null;
-        draftKey = null;
     }
 
     /** Also ends an unlocking that takes too long. */
@@ -501,7 +494,7 @@ final class Model {
         }
         sealDrafts();
         view.closeDialogs();
-        forgetKeys();
+        draftKey = null;
         if (vault != null) {
             vault.forget();
             Memory.wipe();
@@ -559,6 +552,7 @@ final class Model {
 
     /** The next one, if there is another. */
     void editorClosed() {
+        Memory.wipe();
         restoreDraft(false);
     }
 
@@ -609,13 +603,23 @@ final class Model {
         }
     }
 
+    private Opened openAgain(Path from, Vault now, boolean withKeyFile)
+            throws IOException, KdbxException {
+        byte[] known = now.key();
+        try {
+            return open(from, List.of(known), withKeyFile, false);
+        } finally {
+            Arrays.fill(known, (byte) 0);
+        }
+    }
+
     /** Takes over what another program or device has written, e.g. in a synchronised folder. */
     void checkFile() {
         if (!canEdit() || check != null) {
             return;
         }
         VaultFile known = file;
-        byte[] mine = key.clone();
+        Vault now = vault;
         Path from = path;
         boolean withKeyFile = usesKeyFile;
         Object token = new Object();
@@ -626,14 +630,13 @@ final class Model {
                     Exception error = null;
                     try {
                         if (known.hasChangedElsewhere()) {
-                            opened = open(from, List.of(mine), withKeyFile, false);
+                            opened = openAgain(from, now, withKeyFile);
                         }
                     } catch (Exception e) {
                         error = e;
                     } catch (OutOfMemoryError | StackOverflowError e) {
                         error = new IOException(e);
                     }
-                    Arrays.fill(mine, (byte) 0);
                     Opened result = opened;
                     Exception problem = error;
                     Platform.runLater(
@@ -683,18 +686,14 @@ final class Model {
     }
 
     private interface Change {
-        /** Returns the new key if it is another one now, otherwise null. */
-        byte[] apply(Vault vault) throws Exception;
+        /** Returns whether it has another key now. */
+        boolean apply(Vault vault) throws Exception;
     }
 
     private record Saved(
-            Vault vault, List<Entry> entries, byte[] newKey, SealedDraft.Key newDraftKey) {
+            Vault vault, List<Entry> entries, SealedDraft.Key newDraftKey) {
         void forget() {
             vault.forget();
-            if (newKey != null) {
-                Arrays.fill(newKey, (byte) 0);
-                newDraftKey.forget();
-            }
         }
     }
 
@@ -736,7 +735,7 @@ final class Model {
                     } else {
                         changed.add(id, editing.draft(), editing.group(), Instant.now());
                     }
-                    return null;
+                    return false;
                 },
                 () -> {
                     selected = id;
@@ -757,7 +756,7 @@ final class Model {
             save(
                     changed -> {
                         changed.trash(id, Instant.now());
-                        return null;
+                        return false;
                     },
                     () -> selected = next,
                     null,
@@ -779,12 +778,15 @@ final class Model {
         run(
                 () -> {
                     try {
-                        byte[] newKey = change.apply(changed);
+                        SealedDraft.Key newDraftKey = null;
+                        if (change.apply(changed)) {
+                            byte[] newKey = changed.key();
+                            newDraftKey = SealedDraft.Key.make(newKey, changed);
+                            Arrays.fill(newKey, (byte) 0);
+                        }
                         List<Entry> found = changed.entries();
-                        SealedDraft.Key newDraftKey =
-                                newKey == null ? null : SealedDraft.Key.make(newKey);
                         target.write(changed.encoded(), Instant.now());
-                        return new Saved(changed, found, newKey, newDraftKey);
+                        return new Saved(changed, found, newDraftKey);
                     } catch (Exception | OutOfMemoryError | StackOverflowError e) {
                         changed.forget();
                         boolean isUncertain =
@@ -799,9 +801,7 @@ final class Model {
                 (saved, error) -> {
                     if (error == null) {
                         notice = null;
-                        if (saved.newKey != null) {
-                            forgetKeys();
-                            key = saved.newKey;
+                        if (saved.newDraftKey != null) {
                             draftKey = saved.newDraftKey;
                         }
                         show(saved.vault, saved.entries);
@@ -844,19 +844,14 @@ final class Model {
             return;
         }
         Path from = path;
-        byte[] mine = key.clone();
+        Vault now = vault;
         boolean withKeyFile = usesKeyFile;
         run(
-                () -> {
-                    try {
-                        return open(from, List.of(mine), withKeyFile, false);
-                    } finally {
-                        Arrays.fill(mine, (byte) 0);
-                    }
-                },
+                () -> openAgain(from, now, withKeyFile),
                 (opened, error) -> {
                     if (error == null) {
-                        Editing editing = view.editing();
+                        Editing typed = view.editing();
+                        Editing editing = typed == null ? null : typed.plain();
                         show(opened);
                         view.refresh();
                         if (editing != null) {
@@ -919,7 +914,11 @@ final class Model {
     /** Whether it opens the database, as long as that takes no key file. */
     boolean isPassword(char[] password) {
         byte[] made = Vault.key(password, null);
-        return isOpen() && vault.isKey(made);
+        try {
+            return isOpen() && vault.isKey(made);
+        } finally {
+            Arrays.fill(made, (byte) 0);
+        }
     }
 
     /** Null without one. */
@@ -932,7 +931,10 @@ final class Model {
     }
 
     private static void require(char[] password, byte[] keyFile, Vault vault) throws Refused {
-        if (!vault.isKey(Vault.key(password, keyFile))) {
+        byte[] made = Vault.key(password, keyFile);
+        boolean isRight = vault.isKey(made);
+        Arrays.fill(made, (byte) 0);
+        if (!isRight) {
             throw new Refused(text("key.wrong"));
         }
     }
@@ -949,7 +951,8 @@ final class Model {
                         throw new Refused(text("key.same"));
                     }
                     changed.changeKey(made, Instant.now());
-                    return made;
+                    Arrays.fill(made, (byte) 0);
+                    return true;
                 },
                 () -> {
                     view.closeDialogs();
@@ -994,7 +997,8 @@ final class Model {
                     settings.setKeyFile(target);
                     byte[] both = Vault.key(password, second);
                     changed.changeKey(both, Instant.now());
-                    return both;
+                    Arrays.fill(both, (byte) 0);
+                    return true;
                 },
                 () -> {
                     usesKeyFile = true;
@@ -1040,7 +1044,8 @@ final class Model {
                     require(password.clone(), readSecond(keyFile), changed);
                     byte[] made = Vault.key(password, null);
                     changed.changeKey(made, Instant.now());
-                    return made;
+                    Arrays.fill(made, (byte) 0);
+                    return true;
                 },
                 () -> {
                     usesKeyFile = false;

@@ -40,6 +40,7 @@ import android.window.OnBackInvokedDispatcher;
 import de.schliweb.keepakey.kdbx.Entry;
 import de.schliweb.keepakey.kdbx.KdbxException;
 import de.schliweb.keepakey.kdbx.KeyFile;
+import de.schliweb.keepakey.kdbx.Secret;
 import de.schliweb.keepakey.kdbx.Vault;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
@@ -93,6 +94,9 @@ public final class MainActivity extends Activity {
 
     private CancellationSignal prompt;
     private List<Entry> entries;
+
+    /** Null while locked. */
+    private Vault vault;
     private Adapter adapter;
     private long lockAt;
     private boolean started;
@@ -432,12 +436,16 @@ public final class MainActivity extends Activity {
      *
      * @param changed when one of them was last changed, or null
      */
-    private record Outcome(List<Entry> entries, Instant changed, boolean isOldCopy, int error) {
+    private record Outcome(
+            Vault vault, List<Entry> entries, Instant changed, boolean isOldCopy, int error) {
         static Outcome of(byte[] database, byte[] key, boolean isOldCopy) throws KdbxException {
             Vault vault = Vault.open(database, key);
-            try {
-                return new Outcome(vault.entries(), vault.lastChange(), isOldCopy, 0);
-            } finally {
+            vault.forgetKey();
+            return new Outcome(vault, vault.entries(), vault.lastChange(), isOldCopy, 0);
+        }
+
+        void forget() {
+            if (vault != null) {
                 vault.forget();
             }
         }
@@ -473,7 +481,7 @@ public final class MainActivity extends Activity {
                 // no copy, or not for this password: the file's own problem counts
             }
         }
-        return new Outcome(null, null, false, error);
+        return new Outcome(null, null, null, false, error);
     }
 
     // ------------------------------------------------------------ locking
@@ -546,6 +554,7 @@ public final class MainActivity extends Activity {
     private void unlocked(int which, Outcome outcome, byte[] key, boolean quickly) {
         if (which != attempt || !started) {
             Arrays.fill(key, (byte) 0);
+            outcome.forget();
             return; // locked or left in the meantime
         }
         busy(false);
@@ -581,6 +590,7 @@ public final class MainActivity extends Activity {
                         && this.<CheckBox>findViewById(R.id.quick).isChecked();
         this.<EditText>findViewById(R.id.master).setText("");
         hideKeyboard();
+        vault = outcome.vault();
         entries = outcome.entries();
         TextView notice = findViewById(R.id.notice);
         Instant changed = outcome.changed();
@@ -739,6 +749,10 @@ public final class MainActivity extends Activity {
         cancelPrompt();
         handler.removeCallbacks(lockLater);
         entries = null;
+        if (vault != null) {
+            vault.forget(); // nothing secret can be read any more, whatever is left in memory
+            vault = null;
+        }
         shown.clear();
         adapter.notifyDataSetChanged();
         this.<ViewGroup>findViewById(R.id.fields).removeAllViews();
@@ -828,19 +842,19 @@ public final class MainActivity extends Activity {
         visible(R.id.path, !entry.path().isEmpty());
         ViewGroup fields = findViewById(R.id.fields);
         fields.removeAllViews();
-        addField(fields, getString(R.string.user_name), entry.userName(), false);
+        addField(fields, getString(R.string.user_name), Secret.plain(entry.userName()), false);
         addField(fields, getString(R.string.password), entry.password(), true);
         addField(fields, getString(R.string.previous_password), entry.previousPassword(), true);
-        addField(fields, getString(R.string.url), entry.url(), false);
+        addField(fields, getString(R.string.url), Secret.plain(entry.url()), false);
         for (Entry.Extra extra : entry.extras()) {
             addField(fields, extra.name(), extra.value(), extra.hidden());
         }
-        addField(fields, getString(R.string.notes), entry.notes(), false);
+        addField(fields, getString(R.string.notes), Secret.plain(entry.notes()), false);
         findViewById(R.id.scroll).scrollTo(0, 0);
         show(R.id.detail_pane);
     }
 
-    private void addField(ViewGroup fields, String name, String value, boolean secret) {
+    private void addField(ViewGroup fields, String name, Secret value, boolean secret) {
         if (value.isEmpty()) {
             return;
         }
@@ -857,7 +871,7 @@ public final class MainActivity extends Activity {
                         reveal(text, show, name, value, !Boolean.TRUE.equals(show.getTag()));
                     });
         } else {
-            text.setText(value);
+            text.setText(value.text());
             show.setVisibility(View.GONE);
         }
         ImageButton copy = field.findViewById(R.id.field_copy);
@@ -865,14 +879,14 @@ public final class MainActivity extends Activity {
         copy.setOnClickListener(
                 v -> {
                     touched();
-                    ClipboardCleaner.copy(this, value);
+                    ClipboardCleaner.copy(this, value.text());
                     Toast.makeText(this, R.string.copied, Toast.LENGTH_LONG).show();
                 });
         fields.addView(field);
     }
 
-    private void reveal(TextView text, ImageButton button, String name, String value, boolean on) {
-        text.setText(on ? value : "••••••••"); // always eight: the length is nobody's business
+    private void reveal(TextView text, ImageButton button, String name, Secret value, boolean on) {
+        text.setText(on ? value.text() : "••••••••"); // always eight: the length is nobody's business
         text.setContentDescription(on ? null : getString(R.string.hidden));
         button.setTag(on);
         button.setImageResource(on ? R.drawable.ic_hide : R.drawable.ic_show);

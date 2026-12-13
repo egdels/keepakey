@@ -14,16 +14,20 @@ public record Entry(
         String id,
         String title,
         String userName,
-        String password,
-        String previousPassword,
+        Secret password,
+        Secret previousPassword,
         String url,
         String notes,
         String path,
         List<Extra> extras,
         Instant changed) {
 
-    /** A field the user added; {@code hidden} like a password. */
-    public record Extra(String name, String value, boolean hidden) {
+    /** A field the user added; {@code hidden} like a password, and only then encrypted. */
+    public record Extra(String name, Secret value, boolean hidden) {
+        public Extra(String name, String value, boolean hidden) {
+            this(name, Secret.plain(value), hidden);
+        }
+
         @Override
         public String toString() {
             return "Extra";

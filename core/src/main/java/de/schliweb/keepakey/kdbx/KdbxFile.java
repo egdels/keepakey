@@ -17,6 +17,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.zip.GZIPInputStream;
@@ -68,7 +69,18 @@ final class KdbxFile {
     private static final int INNER_KEY = 2;
     private static final int INNER_ATTACHMENT = 3;
 
-    private record Field(int id, byte[] value) {}
+    /**
+     * @param secret what an attachment holds, instead of {@code value}; otherwise null
+     */
+    private record Field(int id, byte[] value, Secret secret) {
+        Field(int id, byte[] value) {
+            this(id, value, null);
+        }
+
+        byte[] content() {
+            return secret == null ? value : secret.bytes();
+        }
+    }
 
     private static final class Fields {
         final List<Field> list = new ArrayList<>();
@@ -126,9 +138,9 @@ final class KdbxFile {
 
         private static void write(Bytes.Output out, Field field, boolean wide) {
             out.write(field.id);
-            byte[] length = Bytes.le32(field.value.length);
-            out.write(length, 0, wide ? 4 : 2);
-            out.add(field.value);
+            byte[] content = field.content();
+            out.write(Bytes.le32(content.length), 0, wide ? 4 : 2);
+            out.add(content);
         }
     }
 
@@ -141,10 +153,14 @@ final class KdbxFile {
 
     Node root;
 
-    private KdbxFile() {}
+    private final Shield shield;
+
+    private KdbxFile(Shield shield) {
+        this.shield = shield;
+    }
 
     KdbxFile copy() {
-        KdbxFile copy = new KdbxFile();
+        KdbxFile copy = new KdbxFile(shield);
         copy.major = major;
         copy.version = version;
         copy.header = header.copy();
@@ -191,10 +207,11 @@ final class KdbxFile {
 
     // ------------------------------------------------------------ reading
 
-    static KdbxFile read(byte[] data, byte[] key) throws KdbxException {
+    /** @param shield for everything secret in it */
+    static KdbxFile read(byte[] data, byte[] key, Shield shield) throws KdbxException {
         return named(
                 () -> {
-                    KdbxFile file = new KdbxFile();
+                    KdbxFile file = new KdbxFile(shield);
                     file.load(data, key);
                     return file;
                 });
@@ -244,10 +261,24 @@ final class KdbxFile {
             }
             encrypted.add(block);
         }
-        byte[] content = unpack(decrypt(encrypted.toByteArray(), transformed));
-        ByteBuffer in = little(content);
-        inner = Fields.read(in, true);
-        root = Node.parse(content, in.position(), streamCipher(inner.need(INNER_CIPHER), inner.need(INNER_KEY)));
+        byte[] plain = decrypt(encrypted.toByteArray(), transformed);
+        byte[] content = unpack(plain);
+        try {
+            ByteBuffer in = little(content);
+            inner = Fields.read(in, true);
+            byte[] streamKey = inner.need(INNER_KEY);
+            root =
+                    Node.parse(
+                            content,
+                            in.position(),
+                            streamCipher(inner.need(INNER_CIPHER), streamKey),
+                            shield);
+            Arrays.fill(streamKey, (byte) 0); // every writing takes a new one
+            inner.list.replaceAll(
+                    field -> field.id == INNER_ATTACHMENT ? sealed(field.value) : field);
+        } finally {
+            wipe(plain, content, transformed, macKey);
+        }
     }
 
     private void loadVersion3(ByteBuffer file, byte[] headerBytes, byte[] key)
@@ -265,7 +296,8 @@ final class KdbxFile {
         if (!MessageDigest.isEqual(Arrays.copyOf(first, start.length), start)) {
             throw new KdbxException(Reason.WRONG_PASSWORD_OR_DAMAGED, "start bytes");
         }
-        ByteBuffer blocks = little(decrypt(encrypted, transformed));
+        byte[] plain = decrypt(encrypted, transformed);
+        ByteBuffer blocks = little(plain);
         blocks.position(start.length);
         Bytes.Output joined = new Bytes.Output();
         while (true) {
@@ -280,11 +312,17 @@ final class KdbxFile {
             }
             joined.add(block);
         }
-        root =
-                Node.parse(
-                        unpack(joined.toByteArray()),
-                        0,
-                        streamCipher(header.need(STREAM_CIPHER), header.need(STREAM_KEY)));
+        byte[] content = unpack(joined.toByteArray());
+        try {
+            root =
+                    Node.parse(
+                            content,
+                            0,
+                            streamCipher(header.need(STREAM_CIPHER), header.need(STREAM_KEY)),
+                            shield);
+        } finally {
+            wipe(plain, content, transformed);
+        }
         // The only thing that shows a changed header in this format, e.g. another key for the
         // passwords, which would then be wrong ones.
         Node meta = root.child("Meta");
@@ -293,6 +331,16 @@ final class KdbxFile {
                 && !hash.equals(Base64.getEncoder().encodeToString(Bytes.sha256(headerBytes)))) {
             throw new KdbxException(Reason.DAMAGED, "header hash");
         }
+    }
+
+    private static void wipe(byte[]... all) {
+        for (byte[] one : all) {
+            Arrays.fill(one, (byte) 0);
+        }
+    }
+
+    private Field sealed(byte[] attachment) {
+        return new Field(INNER_ATTACHMENT, new byte[0], Secret.seal(shield, attachment));
     }
 
     private byte[] decrypt(byte[] data, byte[] transformed)
@@ -423,22 +471,22 @@ final class KdbxFile {
         return kdf.bytes();
     }
 
-    private static int addAttachment(Fields inside, Node node) throws IOException {
-        byte[] flag = {(byte) (node.secret == null ? 0 : 1)};
-        inside.list.add(new Field(INNER_ATTACHMENT, Bytes.join(flag, attachment(node))));
+    private int addAttachment(Fields inside, Node node) throws IOException {
+        byte[] flag = {(byte) (node.isProtected() ? 1 : 0)};
+        inside.list.add(sealed(Bytes.join(flag, attachment(node))));
         return inside.list.size() - 3;
     }
 
     private static byte[] attachment(Node node) throws IOException {
-        if (node.secret != null) {
-            return node.secret;
+        if (node.secret != null && node.isProtected()) {
+            return node.secret.bytes();
         }
-        byte[] data = Base64.getMimeDecoder().decode(node.text);
+        byte[] data = Base64.getMimeDecoder().decode(node.content());
         boolean packed = "true".equalsIgnoreCase(node.attributes.get("Compressed"));
         return packed && data.length > 0 ? gunzip(data) : data;
     }
 
-    private static void convert(Node node, Fields inside, Map<String, Integer> places, String now)
+    private void convert(Node node, Fields inside, Map<String, Integer> places, String now)
             throws IOException {
         if (node.name.equals("Binary") && node.child("Value") != null) {
             Node value = node.child("Value");
@@ -469,7 +517,7 @@ final class KdbxFile {
                     int number = 0;
                     for (Field field : inner.list) {
                         if (field.id == INNER_ATTACHMENT) {
-                            byte[] value = field.value;
+                            byte[] value = field.content();
                             pool.put("" + number++, Arrays.copyOfRange(value, 1, value.length));
                         }
                     }
@@ -525,7 +573,9 @@ final class KdbxFile {
         StreamCipher stream =
                 streamCipher(fresh.inner.need(INNER_CIPHER), fresh.inner.need(INNER_KEY));
         byte[] plain = Bytes.join(fresh.inner.write(true), root.xml(stream));
-        byte[] encrypted = fresh.crypt(Cipher.ENCRYPT_MODE, pack(plain), transformed, true);
+        byte[] packed = pack(plain);
+        byte[] encrypted = fresh.crypt(Cipher.ENCRYPT_MODE, packed, transformed, true);
+        wipe(plain, packed, fresh.inner.need(INNER_KEY));
 
         byte[] macKey = Bytes.sha512(fresh.header.need(SEED), transformed, new byte[] {1});
         Bytes.Output out = new Bytes.Output();
@@ -539,6 +589,7 @@ final class KdbxFile {
             out.add(Bytes.le32(block.length));
             out.add(block);
             if (block.length == 0) {
+                wipe(transformed, macKey);
                 return out.toByteArray();
             }
         }
@@ -581,6 +632,7 @@ final class KdbxFile {
         }
         byte[] encrypted =
                 fresh.crypt(Cipher.ENCRYPT_MODE, plain.toByteArray(), transformed, true);
+        wipe(content, transformed);
         return Bytes.join(headerBytes, encrypted);
     }
 
@@ -604,7 +656,8 @@ final class KdbxFile {
         }
         for (int i = 0; i < mine.size(); i++) {
             if (mine.get(i).id != theirs.get(i).id
-                    || !Arrays.equals(mine.get(i).value, theirs.get(i).value)) {
+                    || !Arrays.equals(mine.get(i).value, theirs.get(i).value)
+                    || !Objects.equals(mine.get(i).secret, theirs.get(i).secret)) {
                 return false;
             }
         }

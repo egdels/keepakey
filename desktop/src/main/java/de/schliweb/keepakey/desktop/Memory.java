@@ -5,10 +5,11 @@ import java.util.List;
 
 /**
  * Java cannot overwrite a text, only forget it, and then it stays in memory until something else
- * needs the space. After locking this makes sure that something does.
+ * needs the space. After locking, and whenever something secret was shown or read, this makes sure
+ * that something does.
  */
 final class Memory {
-    private static final int PIECE = 1 << 20;
+    private static final int[] PIECES = {1 << 20, 1 << 14, 1 << 10};
 
     /** Counts up whenever the memory is needed for something else. */
     private static volatile int turn;
@@ -19,7 +20,30 @@ final class Memory {
         turn++;
     }
 
-    /** Beside everything else, once the window shows that it is locked. */
+    /** At once, for when there is no time; then {@code done}, on another thread. */
+    static void wipeNow(Runnable done) {
+        int mine = ++turn;
+        Thread thread =
+                new Thread(
+                        () -> {
+                            try {
+                                Thread.sleep(200); // for the window to let go of what it showed
+                                wipe(mine);
+                            } catch (InterruptedException e) {
+                                // then without
+                            } finally {
+                                done.run();
+                            }
+                            if (mine == turn) {
+                                wipe(); // for what is let go of only later
+                            }
+                        },
+                        "memory");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    /** Beside everything else, some times within the next seconds. */
     static void wipe() {
         int mine = ++turn;
         Thread thread =
@@ -52,10 +76,12 @@ final class Memory {
         long size = runtime.totalMemory();
         List<byte[]> pieces = new ArrayList<>();
         try {
-            while (mine == turn
-                    && runtime.totalMemory() <= size
-                    && runtime.freeMemory() > 2 * PIECE) {
-                pieces.add(new byte[PIECE]); // Java fills it with zeros
+            for (int piece : PIECES) { // the small ones for what is left between the large ones
+                while (mine == turn
+                        && runtime.totalMemory() <= size
+                        && runtime.freeMemory() > 2 * piece) {
+                    pieces.add(new byte[piece]); // Java fills it with zeros
+                }
             }
         } catch (OutOfMemoryError e) {
             // then it is full, too

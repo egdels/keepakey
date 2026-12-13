@@ -1,9 +1,13 @@
 package de.schliweb.keepakey.kdbx;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.function.Supplier;
 import org.junit.Test;
 
 /** The published test values of the algorithms this project implements itself. */
@@ -69,5 +73,32 @@ public class CipherTest {
         assertEquals(
                 "e3be8fdd8beca2e3ea8ef9475b29a6e7003951e1097a5c38d23b7a5fad9f6844",
                 Bytes.hex(StreamCipher.salsa20(key, new byte[8]).apply(new byte[32])));
+    }
+
+    /** The shield's own ChaCha20 gives the same as the one checked above. */
+    @Test
+    public void shield() {
+        ByteBuffer place = ByteBuffer.allocateDirect(Shield.SIZE);
+        Supplier<ByteBuffer> usual = Shield.places;
+        Shield shield;
+        do { // until none is left over from before
+            Shield.places = () -> place;
+            shield = new Shield();
+        } while (place.getLong(0) == 0);
+        Shield.places = usual;
+        byte[] key = new byte[Shield.SIZE];
+        place.duplicate().get(key);
+        long number = 0x1122334455667788L;
+        byte[] nonce = Bytes.join(Bytes.le64(number), new byte[4]);
+        for (int length : new int[] {0, 1, 63, 64, 65, 1000}) {
+            byte[] text = Bytes.random(length);
+            byte[] sealed = shield.apply(number, text);
+            assertArrayEquals(StreamCipher.chacha20(key, nonce, 0).apply(text), sealed);
+            assertArrayEquals(text, shield.apply(number, sealed));
+        }
+        shield.use();
+        shield.release();
+        assertTrue(shield.isGone());
+        assertEquals(0, place.getLong(0) | place.getLong(8) | place.getLong(16) | place.getLong(24));
     }
 }

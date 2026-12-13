@@ -18,13 +18,24 @@ final class Clip {
 
     private static final String OS = System.getProperty("os.name").toLowerCase(Locale.ROOT);
 
-    /** Null on other systems. */
-    private static final MacClipboard MAC = OS.startsWith("mac") ? new MacClipboard() : null;
+    /** A system's clipboard without JavaFX. Both return false if it does not answer as expected. */
+    interface Native {
+        boolean copy(String value);
+
+        /** Unless something else has been copied since. */
+        boolean clear();
+    }
+
+    /** Null where JavaFX does well enough. */
+    private static final Native NATIVE =
+            OS.startsWith("mac")
+                    ? new MacClipboard()
+                    : OS.startsWith("linux") ? new LinuxClipboard() : null;
 
     private static String ours;
 
-    /** Copied by {@link #MAC}, which knows by itself whether it is still there. */
-    private static boolean isOnMac;
+    /** Copied by {@link #NATIVE}, which knows by itself whether it is still there. */
+    private static boolean isNative;
 
     static {
         TIMER.setOnFinished(e -> clear());
@@ -33,8 +44,8 @@ final class Clip {
     private Clip() {}
 
     static void copy(String value) {
-        isOnMac = MAC != null && MAC.copy(value);
-        if (!isOnMac) {
+        isNative = NATIVE != null && NATIVE.copy(value);
+        if (!isNative) {
             copyMarked(value);
         }
         ours = value;
@@ -72,14 +83,17 @@ final class Clip {
     /** Where the system does not let a program in the background look, it is emptied in any case. */
     static void clear() {
         TIMER.stop();
-        if (ours != null && !(isOnMac && MAC.clear())) {
+        if (ours != null && !(isNative && NATIVE.clear())) {
             Clipboard clipboard = Clipboard.getSystemClipboard();
             String now = clipboard.getString();
             if (now == null ? !hasOther(clipboard) : now.equals(ours)) {
                 clipboard.clear();
             }
         }
-        ours = null;
+        if (ours != null) {
+            ours = null;
+            Memory.wipe();
+        }
     }
 
     private static boolean hasOther(Clipboard clipboard) {

@@ -215,7 +215,7 @@ public class ModelTest {
         assertEquals(text("edit.gone"), view.notice);
         save();
         assertNull(view.editing);
-        assertEquals("neu", entry(disk(PASSWORD).entries(), "Postfach").password());
+        assertEquals("neu", entry(disk(PASSWORD).entries(), "Postfach").password().text());
     }
 
     @Test
@@ -386,7 +386,7 @@ public class ModelTest {
         while (fx(() -> model.isBusy())) {
             Thread.sleep(10);
         }
-        assertEquals("x", entry(disk(PASSWORD).entries(), "Postfach").password());
+        assertEquals("x", entry(disk(PASSWORD).entries(), "Postfach").password().text());
         run(model::checkFile); // and works again afterwards
     }
 }

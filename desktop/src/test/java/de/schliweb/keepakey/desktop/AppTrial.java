@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import javafx.application.Platform;
@@ -140,13 +141,18 @@ public class AppTrial {
         press(text("edit"));
         picture("editor");
         type(text("userName"), "neuer.name");
+        beforeSleep();
+        assertFalse(model().isOpen());
+        assertTrue(model().hasDraft());
+        unlock(PASSWORD);
+        assertTrue("the typing goes on", isShown("neuer.name"));
         press(text("generate"));
         press(text("save"));
         waitUntilIdle();
         assertNull(model().message());
         assertEquals("neuer.name", selected().userName());
-        assertEquals("päßwörd ✓", selected().previousPassword());
-        String generated = selected().password();
+        assertEquals("päßwörd ✓", selected().previousPassword().text());
+        String generated = selected().password().text();
         assertEquals(20, generated.length());
 
         // With the keys only: every message gives the return key back to what is below it.
@@ -209,7 +215,7 @@ public class AppTrial {
         waitUntilIdle();
         assertEquals("Postfach neu", selected().title());
         assertEquals("https://fremd.example", selected().url());
-        assertEquals(generated, selected().password());
+        assertEquals(generated, selected().password().text());
 
         // Locking in the middle of typing.
         press(text("menu.new"));
@@ -417,6 +423,13 @@ public class AppTrial {
             Thread.sleep(50);
         }
         throw new AssertionError("still busy");
+    }
+
+    /** As the system says it; the system may wait less than 2 seconds. */
+    private void beforeSleep() throws Exception {
+        CountDownLatch ready = new CountDownLatch(1);
+        app.beforeSleep(ready::countDown);
+        assertTrue(ready.await(1800, TimeUnit.MILLISECONDS));
     }
 
     private void unlock(String password) throws Exception {

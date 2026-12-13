@@ -16,7 +16,7 @@ import java.lang.invoke.MethodHandle;
  * empty the clipboard and lets its content go to the user's other devices.
  */
 @SuppressWarnings("restricted") // only functions of macOS, with their documented signatures
-final class MacClipboard {
+final class MacClipboard implements Clip.Native {
     private static final long ONLY_THIS_COMPUTER = 1;
 
     private final Linker linker = Linker.nativeLinker();
@@ -26,8 +26,8 @@ final class MacClipboard {
     /** The clipboard's number after the copying; it goes up with every change. */
     private long copied;
 
-    /** Returns false if the system does not answer as expected. */
-    boolean copy(String value) {
+    @Override
+    public boolean copy(String value) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment clipboard = clipboard(arena);
             MethodHandle prepare =
@@ -47,11 +47,9 @@ final class MacClipboard {
         }
     }
 
-    /**
-     * Unless something else has been copied since, which the number tells without looking at it.
-     * Returns false if the system does not answer as expected.
-     */
-    boolean clear() {
+    /** The number tells whether something else has been copied since, without looking at it. */
+    @Override
+    public boolean clear() {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment clipboard = clipboard(arena);
             if (count(arena, clipboard) == copied) {

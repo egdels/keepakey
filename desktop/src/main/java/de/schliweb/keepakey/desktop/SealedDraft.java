@@ -2,6 +2,7 @@ package de.schliweb.keepakey.desktop;
 
 import de.schliweb.keepakey.kdbx.Draft;
 import de.schliweb.keepakey.kdbx.Entry.Extra;
+import de.schliweb.keepakey.kdbx.Secret;
 import de.schliweb.keepakey.kdbx.Vault;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -34,6 +35,11 @@ final class SealedDraft {
             return !draft.equals(before);
         }
 
+        /** One that can still be read when another database is open. */
+        Editing plain() {
+            return new Editing(id, isNew, group, before.plain(), draft.plain());
+        }
+
         @Override
         public String toString() {
             return "Editing";
@@ -45,22 +51,20 @@ final class SealedDraft {
     /** What drafts are sealed with while one database is open. */
     static final class Key {
         private final byte[] salt;
-        private final byte[] bytes;
+        private final Secret bytes;
 
-        private Key(byte[] salt, byte[] bytes) {
+        private Key(byte[] salt, Secret bytes) {
             this.salt = salt;
             this.bytes = bytes;
         }
 
-        /** Takes a moment, so not on the JavaFX thread. */
-        static Key make(byte[] databaseKey) {
+        /**
+         * Takes a moment, so not on the JavaFX thread. Of use until {@code vault} is forgotten.
+         */
+        static Key make(byte[] databaseKey, Vault vault) {
             byte[] salt = new byte[16];
             RANDOM.nextBytes(salt);
-            return new Key(salt, Vault.stretch(databaseKey, salt));
-        }
-
-        void forget() {
-            Arrays.fill(bytes, (byte) 0);
+            return new Key(salt, vault.seal(Vault.stretch(databaseKey, salt)));
         }
     }
 
@@ -74,10 +78,16 @@ final class SealedDraft {
     SealedDraft(Editing editing, Key key) {
         salt = key.salt;
         RANDOM.nextBytes(nonce);
+        byte[] bytes = key.bytes.bytes();
+        byte[] clear = {};
         try {
-            sealed = cipher(Cipher.ENCRYPT_MODE, key.bytes).doFinal(write(editing));
+            clear = write(editing);
+            sealed = cipher(Cipher.ENCRYPT_MODE, bytes).doFinal(clear);
         } catch (GeneralSecurityException | IOException e) {
             throw new IllegalStateException(e);
+        } finally {
+            Arrays.fill(bytes, (byte) 0);
+            Arrays.fill(clear, (byte) 0);
         }
     }
 
@@ -129,13 +139,13 @@ final class SealedDraft {
         for (Draft draft : List.of(editing.before(), editing.draft())) {
             write(out, draft.title());
             write(out, draft.userName());
-            write(out, draft.password());
+            write(out, draft.password().text());
             write(out, draft.url());
             write(out, draft.notes());
             out.writeInt(draft.extras().size());
             for (Extra extra : draft.extras()) {
                 write(out, extra.name());
-                write(out, extra.value());
+                write(out, extra.value().text());
                 out.writeBoolean(extra.hidden());
             }
         }

@@ -4,6 +4,7 @@ import static de.schliweb.keepakey.desktop.Texts.text;
 
 import de.schliweb.keepakey.kdbx.Entry;
 import de.schliweb.keepakey.kdbx.Entry.Extra;
+import de.schliweb.keepakey.kdbx.Secret;
 import de.schliweb.keepakey.desktop.SealedDraft.Editing;
 import java.io.File;
 import java.io.IOException;
@@ -194,6 +195,7 @@ public class App extends Application implements Model.View {
         Timeline clock = new Timeline(new KeyFrame(Duration.seconds(5), e -> tick()));
         clock.setCycleCount(Animation.INDEFINITE);
         clock.play();
+        Sleep.watch(this::beforeSleep);
         refresh();
         stage.show();
         focusFirst();
@@ -255,6 +257,30 @@ public class App extends Application implements Model.View {
         mustLock = false;
         model.lock();
         return true;
+    }
+
+    /** Nothing that opens the passwords may be in what the system now writes to disk. */
+    void beforeSleep(Runnable ready) {
+        long until = System.nanoTime() + 1_000_000_000;
+        Platform.runLater(() -> lockForSleep(until, ready));
+    }
+
+    private void lockForSleep(long until, Runnable ready) {
+        if (model.isWriting() && System.nanoTime() < until) {
+            PauseTransition soon = new PauseTransition(Duration.millis(50));
+            soon.setOnFinished(e -> lockForSleep(until, ready));
+            soon.play();
+            return;
+        }
+        try {
+            Clip.clear();
+            if (password != null) {
+                password.clear();
+            }
+            model.lock(); // what is still being written is written to the end
+        } finally {
+            Memory.wipeNow(ready);
+        }
     }
 
     private void tick() {
@@ -351,7 +377,7 @@ public class App extends Application implements Model.View {
         if (entry != null) {
             copy(
                     text(isUserName ? "userName" : "password"),
-                    isUserName ? entry.userName() : entry.password());
+                    isUserName ? entry.userName() : entry.password().text());
         }
     }
 
@@ -736,7 +762,7 @@ public class App extends Application implements Model.View {
             all.append(one).append('\n');
         }
         for (Extra extra : entry.extras()) {
-            all.append(extra.name()).append('\n').append(extra.hidden() ? "" : extra.value());
+            all.append(extra.name()).append('\n').append(extra.hidden() ? "" : extra.value().text());
             all.append('\n');
         }
         String text = all.toString().toLowerCase(Locale.ROOT);
@@ -761,6 +787,7 @@ public class App extends Application implements Model.View {
             return; // what is shown stays shown
         }
         shown = entry;
+        forgetShown();
         detailBusy = busy.get();
         VBox box = new VBox(14);
         box.getStyleClass().add("detail");
@@ -768,13 +795,13 @@ public class App extends Application implements Model.View {
         if (!entry.path().isEmpty()) {
             box.getChildren().add(Sheet.label(entry.path(), "muted"));
         }
-        addRow(box, text("userName"), entry.userName(), false);
+        addRow(box, text("userName"), Secret.plain(entry.userName()), false);
         addRow(box, text("password"), entry.password(), true);
-        addRow(box, text("url"), entry.url(), false);
+        addRow(box, text("url"), Secret.plain(entry.url()), false);
         for (Extra extra : entry.extras()) {
             addRow(box, extra.name(), extra.value(), extra.hidden());
         }
-        addRow(box, text("notes"), entry.notes(), false);
+        addRow(box, text("notes"), Secret.plain(entry.notes()), false);
         addRow(box, text("previous"), entry.previousPassword(), true);
         if (entry.changed() != null) {
             box.getChildren().add(Sheet.label(text("changed", date(entry.changed())), "muted"));
@@ -796,11 +823,22 @@ public class App extends Application implements Model.View {
 
     private boolean detailBusy;
 
-    private void addRow(VBox box, String name, String value, boolean isHidden) {
+    /** Something hidden has been looked at since the memory was last overwritten. */
+    private boolean wasShown;
+
+    private void forgetShown() {
+        if (wasShown && model.isOpen()) {
+            wasShown = false;
+            Memory.wipe();
+        }
+    }
+
+    /** Decrypted only when it is shown or copied. */
+    private void addRow(VBox box, String name, Secret value, boolean isHidden) {
         if (value.isEmpty()) {
             return;
         }
-        Label content = Sheet.label(isHidden ? DOTS : value);
+        Label content = Sheet.label(isHidden ? DOTS : value.text());
         content.setMaxWidth(Double.MAX_VALUE);
         HBox.setHgrow(content, Priority.ALWAYS);
         HBox row = new HBox(8, content);
@@ -812,7 +850,11 @@ public class App extends Application implements Model.View {
             show.setOnAction(
                     e -> {
                         boolean isShown = !content.getText().equals(DOTS);
-                        content.setText(isShown ? DOTS : value);
+                        content.setText(isShown ? DOTS : value.text());
+                        wasShown = true;
+                        if (isShown) {
+                            forgetShown();
+                        }
                         content.setAccessibleText(isShown ? text("hidden") : null);
                         show.setText(text(isShown ? "do.show" : "do.hide"));
                         show.setAccessibleText(text(isShown ? "show" : "hide", name));
@@ -820,7 +862,7 @@ public class App extends Application implements Model.View {
             row.getChildren().add(show);
         }
         Button copy = small("do.copy", text("copy", name));
-        copy.setOnAction(e -> copy(name, value));
+        copy.setOnAction(e -> copy(name, value.text()));
         row.getChildren().add(copy);
         box.getChildren().add(new VBox(2, Sheet.label(name, "name"), row));
     }
