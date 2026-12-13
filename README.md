@@ -150,6 +150,10 @@ are not those of the JDK, so the core's tests also run there. In an emulator:
 Never use a debug build with real passwords: every computer the phone trusts for debugging can read
 the app's memory there. `-PallowScreenshots` allows screenshots in it.
 
+**Releases.** Pushing a tag such as `v1.0.0` builds the packages for Android, Windows and Linux and puts
+them on GitHub, see `.github/workflows/release.yml`; `v1.0.0-rc1` makes a pre-release. The key for
+signing the Android app is in the repository's secrets and never in the same job as the build.
+
 **Desktop.** Packages are made only for the system and processor the build runs on, and bring their own
 small Java: the one of the JDK, so an outdated one is refused. The oldest version allowed is in
 `desktop/packaging/packaging.gradle`; raise it with every release. The packages are not signed, so
