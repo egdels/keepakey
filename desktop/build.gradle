@@ -88,4 +88,8 @@ test {
     }
 }
 
+// For the packages that bring JavaFX for every system, to start with a Java of one's own.
+ext.javafxVersion = javafx
+ext.javafxModules = modules
+ext.javafxPlatforms = platforms
 apply from: 'packaging/packaging.gradle'

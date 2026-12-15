@@ -51,13 +51,23 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fakeroot xvfb libgtk-3-0
       - if: runner.os == 'Linux'
-        run: xvfb-run -a ./gradlew :core:build :desktop:build :desktop:installer
+        run: xvfb-run -a ./gradlew :core:build :desktop:build :desktop:installer :desktop:portable
       - if: runner.os != 'Linux'
-        run: ./gradlew :core:build :desktop:build :desktop:installer
+        run: ./gradlew :core:build :desktop:build :desktop:installer :desktop:portable
+      - if: matrix.os == 'ubuntu-latest'
+        run: ./gradlew :desktop:jars
+      - shell: bash
+        run: |
+          mkdir packages
+          cp desktop/build/installer/* packages/
+          for folder in portable jars; do
+            if [ -d desktop/build/$folder ]; then cp desktop/build/$folder/* packages/; fi
+          done
+          ls -l packages
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ matrix.os }}
-          path: desktop/build/installer
+          path: packages
           if-no-files-found: error
   android:
     needs: version

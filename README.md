@@ -149,6 +149,21 @@ at once; on the desktop the rest follows with the free memory.
   In both directions an old or incomplete copy on the phone can replace the new file on the share.
 - Require encryption (SMB 3) for the connection.
 
+## Desktop packages
+
+All but the last kind bring their own Java.
+
+| System | To install | To unpack, nothing to install |
+|---|---|---|
+| Windows | `KeepAKey-…-windows-x86_64.msi` | `KeepAKey-…-windows-x86_64.zip`: start `KeepAKey.exe`, or `KeepAKey.bat` where .exe files of unknown origin may not be started |
+| macOS | `KeepAKey-…-macos-arm64.dmg` (Apple silicon), `…-macos-x86_64.dmg` (Intel) | – |
+| Linux | `keepakey_…_amd64.deb`, `…_arm64.deb` | `KeepAKey-…-linux-x86_64.tar.gz`, `…-linux-arm64.tar.gz`: start `KeepAKey/bin/KeepAKey` |
+
+For a Java 25 or newer of one's own there is `KeepAKey-…-jar-<system>.zip`: the app's .jar files and
+JavaFX with its system libraries for that system, started by `KeepAKey.bat` or `keepakey.sh` with the
+same Java options as the other packages. They take the Java in `JAVA_HOME`, else the one on the `PATH`.
+That Java is then part of the app: keeping it up to date is up to you, the app does not check it.
+
 ## Checking a download
 
 The desktop packages are not signed, so check them before installing. Every release has `SHA256SUMS` and a
@@ -182,6 +197,8 @@ desktop app is built.
     ./gradlew :desktop:build               tests; with -Ptrial=<folder> also a walk through the window
     ./gradlew :desktop:appImage            desktop/build/app, runs where it is
     ./gradlew :desktop:installer           desktop/build/installer: .msi (WiX Toolset), .deb (fakeroot) or .dmg
+    ./gradlew :desktop:portable            desktop/build/portable: Windows .zip, Linux .tar.gz, nothing to install
+    ./gradlew :desktop:jars                desktop/build/jars: the .jar files and JavaFX for every system
 
 **Android.** The file for signing stands outside the project and holds `storeFile`, `storePassword`,
 `keyAlias` and `keyPassword`; without it the package is not signed. Android's XML parser and ciphers

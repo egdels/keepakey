@@ -1,6 +1,10 @@
 // Builds the app with its own small Java runtime, for the system the build runs on:
 // ./gradlew appImage        a folder (macOS: an .app) that runs where it is
 // ./gradlew installer       .dmg, .msi or .deb; .msi needs the WiX Toolset, .deb needs fakeroot
+// ./gradlew portable        Windows: a .zip to unpack anywhere, with KeepAKey.exe and KeepAKey.bat;
+//                           Linux: a .tar.gz of the same kind. Nothing to install.
+// ./gradlew jars            for every system a .zip with the app's .jar files and JavaFX, for a Java 25
+//                           of one's own; started by KeepAKey.bat or keepakey.sh
 import org.gradle.process.ExecOperations
 
 def os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
@@ -218,3 +222,114 @@ tasks.named('installer') {
         }
     }
 }
+
+// ---- Packages without installing
+
+def appVersion = project.version.toString()
+def appArch = System.getProperty('os.arch') in ['aarch64', 'arm64'] ? 'arm64' : 'x86_64'
+def javaOptions = project.application.applicationDefaultJvmArgs
+def main = 'de.schliweb.keepakey.desktop/de.schliweb.keepakey.desktop.Main'
+
+// Where KeepAKey.exe may not be started, the same Java with the same options can be started by hand.
+def portableBat = tasks.register('portableBat') {
+    def out = work.map { it.file('portable/KeepAKey.bat') }
+    inputs.property('options', javaOptions)
+    outputs.file(out)
+    doLast {
+        out.get().asFile.text = [
+            '@echo off',
+            'rem Starts KeepAKey with the Java that comes with it, for where KeepAKey.exe may not be started.',
+            "start \"\" \"%~dp0runtime\\bin\\javaw.exe\" ${javaOptions.join(' ')} --module $main",
+            ''].join('\r\n')
+    }
+}
+if (isWindows) {
+    tasks.register('portable', Zip) {
+        from(tasks.named('appImage'))
+        from(portableBat) { into 'KeepAKey' }
+        archiveFileName = "KeepAKey-$appVersion-windows-${appArch}.zip"
+        destinationDirectory = layout.buildDirectory.dir('portable')
+    }
+} else if (!isMac) {
+    tasks.register('portable', Tar) {
+        from(tasks.named('appImage'))
+        compression = Compression.GZIP
+        archiveFileName = "KeepAKey-$appVersion-linux-${appArch}.tar.gz"
+        destinationDirectory = layout.buildDirectory.dir('portable')
+    }
+} else {
+    tasks.register('portable') { // a .dmg needs no installing anyway
+        doLast { println 'On macOS the .dmg is already that.' }
+    }
+}
+
+// The app's .jar files and JavaFX for one system, for whoever has a Java 25 or newer. JavaFX' system
+// libraries lie beside its .jar files (on Windows in bin), where JavaFX looks first: so they are not
+// unpacked into the user's home, as from the .jar files alone.
+def starters = tasks.register('starters') {
+    def out = work.map { it.dir('starters') }
+    inputs.property('options', javaOptions)
+    outputs.dir(out)
+    doLast {
+        def folder = out.get().asFile
+        folder.mkdirs()
+        new File(folder, 'KeepAKey.bat').text = [
+            '@echo off',
+            'rem Starts KeepAKey with a Java 25 or newer: the one in JAVA_HOME, else the one on the PATH.',
+            'setlocal',
+            'set "java=javaw"',
+            'if defined JAVA_HOME set "java=%JAVA_HOME%\\bin\\javaw.exe"',
+            "start \"\" \"%java%\" ${javaOptions.join(' ')} --module-path \"%~dp0lib\" --module $main",
+            ''].join('\r\n')
+        ['linux', 'mac'].each { system ->
+            def dock = system == 'mac' ? ' -Xdock:name=KeepAKey' : ''
+            new File(folder, "keepakey-${system}.sh").text = [
+                '#!/bin/sh',
+                '# Starts KeepAKey with a Java 25 or newer: the one in JAVA_HOME, else the one on the PATH.',
+                'here=$(cd "$(dirname "$0")" && pwd)',
+                'java=${JAVA_HOME:+$JAVA_HOME/bin/}java',
+                "exec \"\$java\" ${javaOptions.join(' ')}$dock --module-path \"\$here/lib\" --module $main",
+                ''].join('\n')
+        }
+    }
+}
+def jarTasks = javafxPlatforms.collect { platform ->
+    def fxJars = configurations.detachedConfiguration(*javafxModules.collect {
+        dependencies.create("org.openjfx:javafx-$it:${javafxVersion}:$platform@jar")
+    })
+    def windows = platform == 'win'
+    def mac = platform.startsWith('mac')
+    def name = windows ? 'windows-x86_64'
+            : mac ? (platform.endsWith('aarch64') ? 'macos-arm64' : 'macos-x86_64')
+            : (platform.endsWith('aarch64') ? 'linux-arm64' : 'linux-x86_64')
+    def archives = objects.newInstance(FileTool).archives
+    tasks.register("jar-$platform", Zip) {
+        def top = "KeepAKey-$appVersion"
+        into("$top/lib") {
+            from(tasks.named('jar'))
+            from(coreJar)
+            from(fxJars)
+        }
+        def beside = windows ? "$top/bin" : "$top/lib"
+        from(fxJars.elements.map { all -> all.collect { archives.zipTree(it) } }) {
+            include(libraries.collect { "**/*$it" })
+            eachFile { it.path = "$beside/${it.name}" }
+            includeEmptyDirs = false
+        }
+        into(top) {
+            from(rootProject.file('LICENSE'))
+            from(rootProject.file('THIRD-PARTY-NOTICES.md'))
+        }
+        into(top) {
+            from(starters) {
+                include windows ? 'KeepAKey.bat' : "keepakey-${mac ? 'mac' : 'linux'}.sh"
+                rename { windows ? it : 'keepakey.sh' }
+                filePermissions { unix('rwxr-xr-x') }
+            }
+        }
+        duplicatesStrategy = DuplicatesStrategy.FAIL
+        archiveFileName = "KeepAKey-$appVersion-jar-${name}.zip"
+        destinationDirectory = layout.buildDirectory.dir('jars')
+    }
+}
+tasks.register('jars') { dependsOn jarTasks }

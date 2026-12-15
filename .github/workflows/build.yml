@@ -32,17 +32,21 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fakeroot xvfb libgtk-3-0
       - if: runner.os == 'Linux'
-        run: xvfb-run -a ./gradlew :core:build :desktop:build :desktop:installer -Ptrial=${{ github.workspace }}/build/trial
+        run: xvfb-run -a ./gradlew :core:build :desktop:build :desktop:installer :desktop:portable -Ptrial=${{ github.workspace }}/build/trial
       - if: runner.os == 'Windows'
-        run: ./gradlew :core:build :desktop:build :desktop:installer -Ptrial=${{ github.workspace }}/build/trial
+        run: ./gradlew :core:build :desktop:build :desktop:installer :desktop:portable -Ptrial=${{ github.workspace }}/build/trial
       - if: runner.os == 'macOS'
         run: ./gradlew :core:build :desktop:build :desktop:installer
+      - if: matrix.os == 'ubuntu-latest'
+        run: ./gradlew :desktop:jars
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.os }}
           path: |
             desktop/build/installer
+            desktop/build/portable
+            desktop/build/jars
             build/trial
             */build/reports/tests
   android:
