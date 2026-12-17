@@ -281,7 +281,11 @@ final class Argon2 {
             }
             last.putLong(word);
         }
-        return longHash(length, last.array());
+        try {
+            return longHash(length, last.array());
+        } finally {
+            Arrays.fill(last.array(), (byte) 0); // the key is made of nothing else
+        }
     }
 
     /** The variable-length hash H' of the RFC. */

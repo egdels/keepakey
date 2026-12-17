@@ -132,11 +132,14 @@ final class Node {
     private static final int MAX_DEPTH = 200;
 
     private static final List<String> NO_LIMITS =
-            List.of("maxGeneralEntitySizeLimit", "totalEntitySizeLimit");
+            List.of("maxGeneralEntitySizeLimit", "totalEntitySizeLimit", "maxElementDepth");
 
     static Node parse(byte[] xml, int offset, StreamCipher cipher, Shield shield)
             throws KdbxException {
         Parser parser = new Parser(cipher, shield);
+        if (hasDocumentType(xml, offset)) {
+            throw new KdbxException(Reason.DAMAGED, "XML");
+        }
         try {
             SAXParser sax = SAXParserFactory.newInstance().newSAXParser();
             sax.getXMLReader().setProperty(LEXICAL_HANDLER, parser);
@@ -156,15 +159,85 @@ final class Node {
     }
 
     /**
+     * Whether a document type stands before the first element, looked for before any parser sees
+     * the document. The parser of older Android versions is only stopped by {@link
+     * Parser#startDTD} once it has gone through the whole document, and a few lines that name
+     * each other again and again keep it busy for years.
+     */
+    static boolean hasDocumentType(byte[] xml, int offset) {
+        int at = offset;
+        while (true) {
+            at = skip(xml, at, true);
+            if (at >= xml.length || xml[at] != '<') {
+                return false; // no XML; the parser says so
+            }
+            at = skip(xml, at + 1, false);
+            if (at < xml.length && xml[at] == '?') {
+                at = after(xml, at, "?>");
+            } else if (at < xml.length && xml[at] == '!') {
+                int next = skip(xml, at + 1, false);
+                if (next >= xml.length || xml[next] != '-') {
+                    return true;
+                }
+                at = after(xml, next, "-->");
+            } else {
+                return false; // the first element
+            }
+        }
+    }
+
+    /**
+     * The next place that counts. Zeros never do: a document in which every character takes two
+     * bytes is looked through just the same.
+     *
+     * @param space whether white space and the mark at the beginning of a file are skipped too
+     */
+    private static int skip(byte[] xml, int from, boolean space) {
+        int at = from;
+        while (at < xml.length) {
+            int c = xml[at] & 0xff;
+            boolean isSpace = c == ' ' || c == '\t' || c == '\r' || c == '\n' || c >= 0x80;
+            if (c != 0 && !(space && isSpace)) {
+                break;
+            }
+            at++;
+        }
+        return at;
+    }
+
+    /** The place after the next {@code end}, or the end of the document. */
+    private static int after(byte[] xml, int from, String end) {
+        int same = 0;
+        for (int at = from; at < xml.length; at++) {
+            if (xml[at] == 0) {
+                continue;
+            }
+            if (xml[at] == end.charAt(same)) {
+                same++;
+            } else if (xml[at] != end.charAt(0)) {
+                same = 0;
+            } else if (same < 2) {
+                same = 1; // of "--->" the last two hyphens count, and stay
+            }
+            if (same == end.length()) {
+                return at + 1;
+            }
+        }
+        return xml.length;
+    }
+
+    /**
      * Java counts every &amp;amp; as an entity and gives up after 100,000. What the limits are
-     * against needs a document type, which is refused here. Android has no such limits.
+     * against needs a document type, which is refused here. Newer versions of Java also give up
+     * at 100 elements in each other, where this class has a limit of its own. Android has no such
+     * limits.
      */
     private static void liftLimits(SAXParser sax) throws SAXException {
         for (String limit : NO_LIMITS) {
             try {
                 sax.setProperty("jdk.xml." + limit, "0");
             } catch (SAXNotRecognizedException e) {
-                return;
+                // an older Java or Android, which does not have this one
             }
         }
     }
@@ -260,7 +333,11 @@ final class Node {
         out.append('<').append(name);
         attributes.forEach(
                 (key, value) ->
-                        out.append(' ').append(key).append("=\"").append(escape(value)).append('"'));
+                        out.append(' ')
+                                .append(key)
+                                .append("=\"")
+                                .append(escape(value).replace("\n", "&#10;"))
+                                .append('"'));
         String content;
         if (secret != null && isProtected()) {
             byte[] clear = secret.bytes();

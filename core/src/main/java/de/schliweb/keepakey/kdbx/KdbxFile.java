@@ -272,25 +272,31 @@ final class KdbxFile {
         }
         byte[] transformed = deriveKey(key, new Variants(header.need(KDF)));
         byte[] macKey = Bytes.sha512(header.need(SEED), transformed, new byte[] {1});
-        if (!MessageDigest.isEqual(mac, mac(macKey, -1L, headerBytes))) {
-            Bytes.wipe(transformed, macKey);
-            throw new KdbxException(Reason.WRONG_PASSWORD, "header mac");
-        }
-        Bytes.Output encrypted = new Bytes.Output();
-        for (long number = 0; ; number++) {
-            byte[] blockMac = take(file, 32);
-            byte[] block = take(file, file.getInt());
-            if (!MessageDigest.isEqual(blockMac, blockMac(macKey, number, block))) {
-                throw new KdbxException(Reason.DAMAGED, "block mac");
-            }
-            if (block.length == 0) {
-                break;
-            }
-            encrypted.add(block);
-        }
-        byte[] plain = decrypt(encrypted.toByteArray(), transformed);
-        byte[] content = unpack(plain);
+        byte[] plain = {};
+        byte[] content = {};
         try {
+            if (!MessageDigest.isEqual(mac, mac(macKey, -1L, headerBytes))) {
+                throw new KdbxException(Reason.WRONG_PASSWORD, "header mac");
+            }
+            Bytes.Output encrypted = new Bytes.Output();
+            for (long number = 0; ; number++) {
+                byte[] blockMac = take(file, 32);
+                byte[] block = take(file, file.getInt());
+                if (!MessageDigest.isEqual(blockMac, blockMac(macKey, number, block))) {
+                    throw new KdbxException(Reason.DAMAGED, "block mac");
+                }
+                if (block.length == 0) {
+                    break;
+                }
+                encrypted.add(block);
+            }
+            // Nothing proves what comes after the end. Somebody could add to a file there to
+            // make an old state of it look like one that was never seen.
+            if (file.hasRemaining()) {
+                throw new KdbxException(Reason.DAMAGED, "something after the end");
+            }
+            plain = decrypt(encrypted.toByteArray(), transformed);
+            content = unpack(plain);
             ByteBuffer in = little(content);
             inner = Fields.read(in, true);
             byte[] streamKey = inner.need(INNER_KEY);
@@ -324,26 +330,37 @@ final class KdbxFile {
             Bytes.wipe(transformed);
             throw new KdbxException(Reason.WRONG_PASSWORD_OR_DAMAGED, "start bytes");
         }
-        byte[] plain = decrypt(encrypted, transformed);
-        ByteBuffer blocks = little(plain);
-        blocks.position(start.length);
-        Bytes.Output joined = new Bytes.Output();
-        for (int number = 0; ; number++) {
-            if (blocks.getInt() != number) {
-                throw new KdbxException(Reason.DAMAGED, "block number");
-            }
-            byte[] hash = take(blocks, 32);
-            byte[] block = take(blocks, blocks.getInt());
-            if (block.length == 0) {
-                break;
-            }
-            if (!MessageDigest.isEqual(hash, Bytes.sha256(block))) {
-                throw new KdbxException(Reason.DAMAGED, "block hash");
-            }
-            joined.add(block);
-        }
-        byte[] content = unpack(joined.toByteArray());
+        byte[] plain = {};
+        byte[] content = {};
         try {
+            plain = decrypt(encrypted, transformed);
+            ByteBuffer blocks = little(plain);
+            blocks.position(start.length);
+            Bytes.Output joined = new Bytes.Output();
+            for (int number = 0; ; number++) {
+                if (blocks.getInt() != number) {
+                    throw new KdbxException(Reason.DAMAGED, "block number");
+                }
+                byte[] hash = take(blocks, 32);
+                byte[] block = take(blocks, blocks.getInt());
+                if (block.length == 0) {
+                    // As KeePass does: the last one has no content, so its hash is all zeros.
+                    if (!MessageDigest.isEqual(hash, new byte[32])) {
+                        throw new KdbxException(Reason.DAMAGED, "block hash");
+                    }
+                    // Repeating the end of the file would otherwise give the same content in a
+                    // file that looks like another.
+                    if (blocks.hasRemaining()) {
+                        throw new KdbxException(Reason.DAMAGED, "something after the end");
+                    }
+                    break;
+                }
+                if (!MessageDigest.isEqual(hash, Bytes.sha256(block))) {
+                    throw new KdbxException(Reason.DAMAGED, "block hash");
+                }
+                joined.add(block);
+            }
+            content = unpack(joined.toByteArray());
             root =
                     Node.parse(
                             content,
@@ -390,9 +407,16 @@ final class KdbxFile {
     private static final long ENOUGH_PASSES = 3;
 
     /**
+     * About as many rounds of AES take as long as one pass of Argon2 over 64 MiB: measured, 100
+     * million rounds took 1.7 s and a pass between 11 and 30 ms.
+     */
+    private static final long AES_ROUNDS_A_PASS = 1_000_000;
+
+    /**
      * Brings the file to KDBX 4 if it is older, and its key derivation to Argon2id with at least 64
-     * MiB and the work of 3 passes over them. Neither memory nor passes ever become less. Nothing
-     * else changes.
+     * MiB and the work of 3 passes over them. The memory never becomes less, and neither does the
+     * work, which is memory times passes: with more memory that may be fewer passes. Rounds of AES
+     * become as many passes as take about as long. Nothing else changes.
      */
     void modernise() throws KdbxException {
         named(
@@ -417,6 +441,13 @@ final class KdbxFile {
             long work = memory * passes;
             memory = Math.max(memory, ENOUGH_MEMORY);
             passes = Math.max((work + memory - 1) / memory, ENOUGH_PASSES);
+        }
+        if (KDF_AES.contains(id(old.need("$UUID"))) && old.get("R") != null) {
+            // Somebody who chose very many rounds of AES must not wait less than before, and so
+            // neither must who guesses. More than the limit for reading is not possible.
+            long rounds = Math.min(Math.max(little(old.need("R")).getLong(), 0), MAX_ROUNDS);
+            long most = MAX_ARGON2_KIB / (memory >> 10);
+            passes = Math.max(passes, Math.min((rounds + AES_ROUNDS_A_PASS - 1) / AES_ROUNDS_A_PASS, most));
         }
         Variants kdf = new Variants();
         kdf.add(0x42, "$UUID", Bytes.fromHex(KDF_ARGON2ID));
@@ -506,17 +537,22 @@ final class KdbxFile {
         }
         convert(root, inside, places, Times.seconds(Instant.now()));
         Set<Integer> gone = Set.of(TRANSFORM_SEED, ROUNDS, STREAM_KEY, START_BYTES, STREAM_CIPHER);
+        byte[] rounds = header.need(ROUNDS);
         header.list.removeIf(field -> gone.contains(field.id));
-        header.list.add(new Field(KDF, weakest()));
+        header.list.add(new Field(KDF, weakest(rounds)));
         inner = inside;
         version = new byte[] {0, 0, 4, 0};
         major = 4;
     }
 
-    /** Only so that there is one to be replaced by a strong one. */
-    private static byte[] weakest() {
+    /**
+     * Only so that there is one to be replaced by a strong one, which goes by the rounds. Nothing
+     * can be read with it: it has no seed.
+     */
+    private static byte[] weakest(byte[] rounds) {
         Variants kdf = new Variants();
-        kdf.add(0x42, "$UUID", new byte[16]);
+        kdf.add(0x42, "$UUID", Bytes.fromHex("c9d9f39a628a4460bf740d08c18a4fea"));
+        kdf.add(0x05, "R", rounds.length == 8 ? rounds : new byte[8]);
         return kdf.bytes();
     }
 
@@ -621,7 +657,10 @@ final class KdbxFile {
 
         StreamCipher stream =
                 streamCipher(fresh.inner.need(INNER_CIPHER), fresh.inner.need(INNER_KEY));
-        byte[] plain = Bytes.join(fresh.inner.write(true), root.xml(stream));
+        byte[] inside = fresh.inner.write(true);
+        byte[] xml = root.xml(stream);
+        byte[] plain = Bytes.join(inside, xml);
+        Bytes.wipe(inside, xml);
         byte[] packed = pack(plain);
         byte[] encrypted = fresh.crypt(Cipher.ENCRYPT_MODE, packed, transformed, true);
         Bytes.wipe(plain, packed, fresh.inner.need(INNER_KEY));

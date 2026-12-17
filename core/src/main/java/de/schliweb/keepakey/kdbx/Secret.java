@@ -42,10 +42,12 @@ public final class Secret {
 
     /** {@code clear} is overwritten. */
     static Secret seal(Shield shield, byte[] clear) {
-        long number = shield.nextNumber();
-        byte[] sealed = shield.apply(number, clear);
-        Arrays.fill(clear, (byte) 0);
-        return new Secret(shield, number, sealed);
+        try {
+            long number = shield.nextNumber();
+            return new Secret(shield, number, shield.apply(number, clear));
+        } finally {
+            Arrays.fill(clear, (byte) 0);
+        }
     }
 
     static Secret seal(Shield shield, String text) {

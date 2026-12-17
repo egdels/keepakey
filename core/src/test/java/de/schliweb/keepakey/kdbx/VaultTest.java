@@ -483,6 +483,145 @@ public class VaultTest {
     public void misleadingSignsAreShown() {
         assertEquals("a\uFFFDb\uFFFDc", Entry.oneLine("a\u202Eb\nc"));
         assertEquals("Ähre 👩‍💻", Entry.oneLine("Ähre 👩‍💻"));
+        // Invisible ones, which would make two different texts look the same.
+        for (String sign :
+                List.of(
+                        "\u200C", "\u200D", "\u180E", "\u2061", "\u2064", "\u034F", "\u115F",
+                        "\u3164", "\uFFF9", "\u206A", "\uFE0F", "\uDB40\uDC01", "\uDB40\uDC41")) {
+            assertEquals("pay\uFFFDpal", Entry.oneLine("pay" + sign + "pal"));
+            assertEquals("\uFFFDpaypal", Entry.oneLine(sign + "paypal"));
+            assertEquals("paypal\uFFFD", Entry.oneLine("paypal" + sign));
+        }
+        // And where the same ones are part of the writing.
+        for (String text :
+                List.of(
+                        "می\u200Cخواهم", // Persian
+                        "क्\u200Dष", // Hindi
+                        "\uD83C\uDFF4\uDB40\uDC67\uDB40\uDC62\uDB40\uDC65\uDB40\uDC6E\uDB40\uDC67\uDB40\uDC7F", // the flag of England
+                        "1\uFE0F\u20E3 ❤\uFE0F",
+                        "👨‍👩‍👧 👍🏽")) {
+            assertEquals(text, Entry.oneLine(text));
+        }
+    }
+
+    /** Whoever can put a file in the database's place could make an old one look unknown. */
+    @Test
+    public void nothingMayFollowTheEnd() throws Exception {
+        for (String name : List.of("kdbx4_argon2id", "kdbx4_chacha20", "kdbx4_attachments")) {
+            byte[] data = data(name);
+            for (int more : new int[] {1, 16, 100}) {
+                assertEquals(name, Reason.DAMAGED, failure(Arrays.copyOf(data, data.length + more), PASSWORD));
+            }
+            byte[] written = vault(name).encoded();
+            assertEquals(Reason.DAMAGED, failure(Arrays.copyOf(written, written.length + 1), PASSWORD));
+        }
+        // The older format proves less, but its end repeated must not open either.
+        for (String name : List.of("kdbx3_gzip", "kdbx3_plain", "kdbx3_attachments")) {
+            byte[] data = data(name);
+            for (int blocks : new int[] {1, 2, 3}) {
+                byte[] longer = Arrays.copyOf(data, data.length + 16 * blocks);
+                System.arraycopy(data, data.length - 16 * blocks, longer, data.length, 16 * blocks);
+                assertEquals(name, Reason.DAMAGED, failure(longer, PASSWORD));
+            }
+        }
+    }
+
+    private static KdbxFile.Variants aes(long rounds) {
+        KdbxFile.Variants kdf = new KdbxFile.Variants();
+        kdf.add(0x42, "$UUID", Bytes.fromHex("c9d9f39a628a4460bf740d08c18a4fea"));
+        kdf.add(0x05, "R", Bytes.le64(rounds));
+        kdf.add(0x42, "S", new byte[32]);
+        return kdf;
+    }
+
+    /** Very many rounds of AES took long, also for who guesses; that must stay so. */
+    @Test
+    public void manyRoundsOfAesBecomeManyPasses() throws Exception {
+        long[][] all = { // rounds before, passes after
+            {0, 3}, {6000, 3}, {60_000, 3}, {3_000_000, 3}, {3_000_001, 4}, {100_000_000, 100},
+            {1_000_000_000, 256}, {-1, 3}, {Long.MAX_VALUE, 256},
+        };
+        for (long[] one : all) {
+            KdbxFile.Variants kdf = KdbxFile.modern(aes(one[0]));
+            assertArrayEquals(Arrays.toString(one), Bytes.le64(64 << 20), kdf.need("M"));
+            assertArrayEquals(Arrays.toString(one), Bytes.le64(one[1]), kdf.need("I"));
+            assertTrue(KdbxFile.isStrong(kdf));
+        }
+        // What the app writes must be something it reads: the most passes, with the least memory.
+        Vault made = Vault.create("x", key(PASSWORD), NOW);
+        assertEquals(0, again(made).entries().size());
+    }
+
+    @Test
+    public void aKeyFileWithADocumentTypeIsNoXml() throws Exception {
+        String made = new String(KeyFile.make(), StandardCharsets.UTF_8);
+        String start = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
+        assertTrue(made.startsWith(start));
+        for (String type :
+                List.of(
+                        "<!DOCTYPE KeyFile>",
+                        "<!DOCTYPE KeyFile SYSTEM \"file:///etc/hosts\">",
+                        "<!DOCTYPE KeyFile [<!ENTITY a \"AAAA\"><!ENTITY b \"&a;&a;&a;\">]>")) {
+            byte[] file = (start + type + made.substring(start.length())).getBytes(StandardCharsets.UTF_8);
+            assertArrayEquals(type, Bytes.sha256(file), KeyFile.key(file)); // as any other file
+        }
+        // Many laughs in few bytes: it must neither take long nor much memory.
+        StringBuilder bomb = new StringBuilder(start + "<!DOCTYPE KeyFile [<!ENTITY a0 \"AAAAAAAAAA\">");
+        for (int i = 1; i < 12; i++) {
+            bomb.append("<!ENTITY a").append(i).append(" \"");
+            for (int j = 0; j < 10; j++) {
+                bomb.append("&a").append(i - 1).append(';');
+            }
+            bomb.append("\">");
+        }
+        bomb.append("]><KeyFile><Meta><Version>1.0</Version></Meta><Key><Data>&a11;</Data></Key></KeyFile>");
+        byte[] file = bomb.toString().getBytes(StandardCharsets.UTF_8);
+        assertArrayEquals(Bytes.sha256(file), KeyFile.key(file));
+    }
+
+    /** A small file with long names of groups in each other filled the memory. */
+    @Test
+    public void longNamesOfGroupsAreShortened() throws Exception {
+        KdbxFile file = KdbxFile.read(data("kdbx4_argon2id"), key(PASSWORD), SHIELD);
+        Node group = file.root.child("Root").child("Group");
+        String name = "\uD83D\uDE00".repeat(10_000);
+        for (int i = 0; i < 150; i++) {
+            Node inner = new Node("Group", "", new Node("UUID", Vault.newId()), new Node("Name", name));
+            group.children.add(inner);
+            group = inner;
+        }
+        Vault vault = Vault.open(file.encoded(key(PASSWORD)), key(PASSWORD));
+        check(vault.groups().size() == 153, "groups");
+        for (Vault.Group one : vault.groups()) {
+            assertTrue(one.path().length() <= 601);
+            assertEquals(one.path(), Entry.oneLine(one.path())); // no half characters
+        }
+        assertEquals(4, vault.entries().size());
+        assertTrue(vault.lastChange().isAfter(NOW));
+        assertEquals(153, again(vault).groups().size());
+    }
+
+    private static void check(boolean condition, String what) {
+        assertTrue(what, condition);
+    }
+
+    @Test
+    public void aLineFeedInAnAttributeStays() throws Exception {
+        Node node = new Node("KeePassFile", "x");
+        node.attributes.put("A", "a\nb\tc\rd \"e\" <f>");
+        Node read = Node.parse(node.xml(null), 0, null, SHIELD);
+        assertEquals(node.attributes, read.attributes);
+        assertTrue(node.same(read));
+    }
+
+    /** The date both apps tell older states by. */
+    @Test
+    public void aNewKeyIsAChange() throws Exception {
+        Vault vault = vault("kdbx4_argon2id");
+        Instant later = vault.lastChange().plusSeconds(3600);
+        vault.changeKey(key("anderes"), later);
+        assertEquals(later, Vault.open(vault.encoded(), key("anderes")).lastChange());
+        assertEquals(NOW, Vault.create("x", key(PASSWORD), NOW).lastChange());
     }
 
     /** Whatever is changed in a file, there is an answer and no other exception. */
@@ -919,6 +1058,43 @@ public class VaultTest {
         }
         byte[] xml = "<KeePassFile>x &amp; y</KeePassFile>".getBytes(StandardCharsets.UTF_8);
         assertEquals("x & y", Node.parse(xml, 0, null, SHIELD).text);
+    }
+
+    /** Found before the parser starts: the one of older Android versions does not stop at once. */
+    @Test
+    public void aDocumentTypeIsSeenWithoutParsing() throws Exception {
+        String head = "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>";
+        for (String with :
+                List.of(
+                        "<!DOCTYPE a>",
+                        head + "<!DOCTYPE a>",
+                        "\uFEFF" + head + "\r\n\t <!-- <a> -- > --><?b ?><!DOCTYPE a [<!ENTITY b \"c\">]>",
+                        head + "<!-- > --><!doctype a>",
+                        head + "<!-- a ---><?b ??><!DOCTYPE a>",
+                        "<! DOCTYPE a>",
+                        "<!")) {
+            for (java.nio.charset.Charset set :
+                    List.of(StandardCharsets.UTF_8, StandardCharsets.UTF_16LE, StandardCharsets.UTF_16BE, StandardCharsets.UTF_16)) {
+                assertTrue(with, Node.hasDocumentType((with + "<a/>").getBytes(set), 0));
+            }
+        }
+        for (String without :
+                List.of(
+                        "",
+                        "x",
+                        "<a/>",
+                        head + "<a>&lt;!DOCTYPE a></a>",
+                        head + "\n<!-- <!DOCTYPE a> --><?b <!DOCTYPE a> ?><a><![CDATA[<!DOCTYPE a>]]></a>",
+                        "\uFEFF" + head + "<a><!DOCTYPE b></a>")) { // the parser refuses that one
+            for (java.nio.charset.Charset set :
+                    List.of(StandardCharsets.UTF_8, StandardCharsets.UTF_16LE, StandardCharsets.UTF_16BE)) {
+                assertFalse(without, Node.hasDocumentType(without.getBytes(set), 0));
+            }
+        }
+        for (String name : ALL) { // and no database that other software has written
+            assertEquals(4, vault(name).entries().size());
+        }
+        assertFalse(Node.hasDocumentType(KeyFile.make(), 0));
     }
 
     @Test

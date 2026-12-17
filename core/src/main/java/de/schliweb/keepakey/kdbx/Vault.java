@@ -445,10 +445,32 @@ public final class Vault {
         visitor.visit(group, path, deleted);
         for (Node child : group.children) {
             if (child.name.equals("Group")) {
-                String name = child.text("Name");
-                walk(child, path.isEmpty() ? name : path + " / " + name, deleted, bin, visitor);
+                String name = shortened(child.text("Name"), MAX_NAME, false);
+                String longer = path.isEmpty() ? name : path + " / " + name;
+                walk(child, shortened(longer, MAX_PATH, true), deleted, bin, visitor);
             }
         }
+    }
+
+    /** Nobody reads more of it, and many groups with long names in each other fill the memory. */
+    private static final int MAX_NAME = 120;
+
+    private static final int MAX_PATH = 600;
+
+    /** @param atStart whether the beginning is left out, or else the end */
+    private static String shortened(String text, int length, boolean atStart) {
+        if (text.length() <= length) {
+            return text;
+        }
+        int from = atStart ? text.length() - length : 0;
+        String kept = text.substring(from, from + length);
+        // Half a pair of characters at the cut would be no character at all.
+        if (atStart && Character.isLowSurrogate(kept.charAt(0))) {
+            kept = kept.substring(1);
+        } else if (!atStart && Character.isHighSurrogate(kept.charAt(length - 1))) {
+            kept = kept.substring(0, length - 1);
+        }
+        return atStart ? "\u2026" + kept : kept + "\u2026";
     }
 
     /** The groups an entry can be put into; the topmost has an empty path. */
@@ -516,11 +538,15 @@ public final class Vault {
     }
 
     /**
-     * When an entry was last changed or moved, also into the recycle bin; or null. It comes from
-     * inside the database, so unlike the file's date no copying can change it.
+     * When an entry was last changed or moved, also into the recycle bin, or the key of the
+     * database changed; or null. It comes from inside the database, so unlike the file's date no
+     * copying can change it.
      */
     public Instant lastChange() {
         List<Instant> dates = new ArrayList<>();
+        if (meta() != null) {
+            dates.add(Times.parse(meta().text("MasterKeyChanged")));
+        }
         walk(
                 (group, path, deleted) -> {
                     for (Node node : group.children) {

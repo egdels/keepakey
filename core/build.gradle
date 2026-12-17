@@ -15,8 +15,9 @@ tasks.withType(JavaCompile).configureEach {
 // Both apps get everything that sees the passwords from here, so there is no foreign code in it.
 dependencies { testImplementation 'junit:junit:4.13.2' }
 tasks.named('jar') {
-    def foreign = configurations.runtimeClasspath.incoming.resolutionResult.rootComponent
-            .map { it.dependencies*.toString() }
+    // By the files, so that a .jar lying in the project counts as well.
+    def foreign = configurations.runtimeClasspath.incoming.artifacts.resolvedArtifacts
+            .map { it.collect { artifact -> artifact.id.displayName } }
     doFirst {
         if (!foreign.get().isEmpty()) {
             throw new GradleException("Not allowed in the core: ${foreign.get()}")

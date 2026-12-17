@@ -9,11 +9,12 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Locale;
 import javax.xml.parsers.ParserConfigurationException;
+import javax.xml.parsers.SAXParser;
 import javax.xml.parsers.SAXParserFactory;
 import org.xml.sax.Attributes;
 import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
-import org.xml.sax.helpers.DefaultHandler;
+import org.xml.sax.ext.DefaultHandler2;
 
 /**
  * A file that is needed in addition to the password. Of all the kinds KeePass knows, what counts in
@@ -21,6 +22,9 @@ import org.xml.sax.helpers.DefaultHandler;
  */
 public final class KeyFile {
     private static final int MAX_XML = 1 << 16;
+
+    private static final String LEXICAL_HANDLER =
+            "http://xml.org/sax/properties/lexical-handler";
 
     private KeyFile() {}
 
@@ -82,7 +86,7 @@ public final class KeyFile {
         return result;
     }
 
-    private static final class Xml extends DefaultHandler {
+    private static final class Xml extends DefaultHandler2 {
         private final StringBuilder text = new StringBuilder();
         private String root;
         private String version = "";
@@ -92,16 +96,28 @@ public final class KeyFile {
         /** Null if it is no key file in XML; then the bytes of the file themselves are the key. */
         static Xml parse(byte[] file) {
             Xml xml = new Xml();
+            if (Node.hasDocumentType(file, 0)) {
+                return null; // before the parser, see there
+            }
             try {
-                SAXParserFactory.newInstance()
-                        .newSAXParser()
-                        .parse(new ByteArrayInputStream(file), xml);
+                SAXParser sax = SAXParserFactory.newInstance().newSAXParser();
+                sax.getXMLReader().setProperty(LEXICAL_HANDLER, xml);
+                sax.parse(new ByteArrayInputStream(file), xml);
             } catch (SAXException | IOException e) {
                 return null;
             } catch (ParserConfigurationException e) {
                 throw new IllegalStateException(e);
             }
             return "KeyFile".equals(xml.root) ? xml : null;
+        }
+
+        /**
+         * No key file has one, and KeePass does not read one that has. It comes before anything
+         * it could bring along, which a small file could otherwise fill the memory with.
+         */
+        @Override
+        public void startDTD(String name, String publicId, String systemId) throws SAXException {
+            throw new SAXException("document type");
         }
 
         /** Nothing outside the file is ever loaded. */
