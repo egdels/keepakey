@@ -32,8 +32,8 @@ Java is more than half a year old.
 
 ## Android
 
-- Locks when the screen goes off, after 60 s outside the app (30 s if something was copied) and after
-  2 min without a touch. Outside
+- Locks when the screen goes off, after 60 s outside the app (or 30 s after something was copied,
+  whichever is sooner: then the clipboard is emptied) and after 2 min without a touch. Outside
   the app Android may let it happen up to a minute later, and in deep sleep more. Once locked in the
   background the app ends, so that the system clears its memory.
 - No screenshots, no preview among the recent apps, no backup, no windows of other apps on top
@@ -43,7 +43,11 @@ Java is more than half a year old.
 - The file as last opened is kept, encrypted as it is, where only this app can read it. It steps in,
   and the app says so, if the file is missing or incomplete, has another password, is an older state than
   one that was open here, or no longer needs the key file it needed before. The last two are taken over
-  only when you say that they are right.
+  only when you say that they are right. The app recognises the database by its contents, so that
+  goes for a file chosen again in another place as well, and for a database that was opened here
+  before another one (what was seen of the last twenty is kept; the copy is of the last one only).
+  A file that cannot be opened does not say which database it is: for one in another place the copy
+  does not step in.
 - Fingerprint or face (optional, Android 11 and newer): the database's key, not the password, is
   stored encrypted. The key for it stays in the security hardware and is released for one use per
   successful strong biometric check. New fingerprints or faces on the device make it invalid. If a
@@ -79,7 +83,9 @@ one side only are brought together, for the others the editor says so. The app a
 state of the file comes back that it had read or written before a newer one, or whose last change is
 older, until that is confirmed. It recognises the database by its contents, also in another place, but
 knows only what it has seen itself on this computer. A file that suddenly opens without the key file is
-only shown until you say that you removed it.
+only shown until you say that you removed it; for that the key file's name is kept with the backups of
+every database, whichever was open in between. A file with anything after its end is refused: nothing
+proves what is there, and with it an old state could look like one the app has never seen.
 
 Backups are only for viewing in the app. To go back to one, copy it over the database yourself. They
 and the settings (which database, where the key file is) are in `%LOCALAPPDATA%\Schliweb\KeepAKey` on Windows,
@@ -98,8 +104,11 @@ How it protects:
   Windows and KDE, and many programs of that kind on macOS, leave it out. Text that is selected and copied goes the same way.
 - If a file has an older protection (KDBX 3.1, or less than 64 MiB and 3 passes of Argon2), the app says so
   once and offers to convert it to KDBX 4 with Argon2id. A new master password or key file does the same.
-  Stronger settings are never lowered. Old copies of the file still open with the old
-  password. Only the key file's **place** is remembered, so it has to be there for every unlocking.
+  Stronger settings are never lowered: the memory never becomes less, and neither does the work,
+  which is memory times passes. Very many rounds of AES (KDBX 3.1 and some KDBX 4 files) become as many
+  passes as take about as long, so such a file may open more slowly on a phone than before. Old copies
+  of the file still open with the old password. Of the key file only the **place** and the name are
+  remembered, so it has to be there for every unlocking.
 - Locks before the computer sleeps or hibernates, and empties the clipboard: the system tells the app
   and waits a moment. On Linux that takes systemd. Whether newer Windows laptops, which only doze
   ("Modern Standby"), always leave enough time has not been tried yet. If the system offers nothing of the
@@ -129,7 +138,11 @@ What it cannot do:
 - Additional access lists (ACLs) of the database are kept on Windows, but not on Linux: there the new file
   has the owner, group and permissions only.
 - If the computer goes to sleep too suddenly for the app to lock, e.g. with an empty battery, the key
-  for what is encrypted in memory may be written to disk with everything else.
+  for what is encrypted in memory may be written to disk with everything else. The same if encrypting
+  a file that is just being saved takes longer than the system waits (about 1 s on Windows, 3 s on
+  Linux): the app locks all the same, but the key stays in memory until the file is written.
+- If the system refuses to keep the key in memory that is not written to disk, e.g. at its limit for
+  such memory, the app says so where it is unlocked, at the latest after the next locking.
 
 ## In memory
 
@@ -169,8 +182,12 @@ That Java is then part of the app: keeping it up to date is up to you, the app d
 The desktop packages are not signed, so check them before installing. Every release has `SHA256SUMS` and a
 proof that GitHub built the files from this repository:
 
-    gh attestation verify <file> --repo egdels/keepakey
+    gh attestation verify <file> --repo egdels/keepakey \
+        --signer-workflow egdels/keepakey/.github/workflows/release.yml --source-ref refs/tags/v<version>
     sha256sum --check --ignore-missing SHA256SUMS        (Windows: certutil -hashfile <file> SHA256)
+
+The two options make sure that the proof is from the release of exactly that version, not from
+anything else that was ever built in the repository.
 
 Android checks by itself that an update comes from the same author as the version before. For the first
 installation compare the certificate with `app/certificate.sha256`:
