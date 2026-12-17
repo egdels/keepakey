@@ -2,6 +2,7 @@ package de.schliweb.keepakey;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.content.Context;
 import android.os.Bundle;
 import de.schliweb.keepakey.kdbx.CipherTest;
 import de.schliweb.keepakey.kdbx.VaultTest;
@@ -11,9 +12,13 @@ import org.junit.runner.notification.Failure;
 
 /**
  * Runs the core's tests on Android, whose XML parser, ciphers and collation are not those of the
- * JDK. Written by hand so that JUnit remains the only thing the tests need; see README.md.
+ * JDK, and the app's own that need no screen. Written by hand so that JUnit remains the only thing
+ * the tests need; see README.md.
  */
 public final class CoreOnAndroid extends Instrumentation {
+    /** The app under test, for tests that store something. */
+    static Context app;
+
     @Override
     public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
@@ -22,7 +27,9 @@ public final class CoreOnAndroid extends Instrumentation {
 
     @Override
     public void onStart() {
-        Result result = JUnitCore.runClasses(CipherTest.class, VaultTest.class);
+        app = getTargetContext();
+        Result result =
+                JUnitCore.runClasses(CipherTest.class, VaultTest.class, LastCopyTest.class);
         StringBuilder text = new StringBuilder("\n");
         for (Failure failure : result.getFailures()) {
             text.append(failure.getTestHeader()).append('\n').append(failure.getTrace());

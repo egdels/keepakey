@@ -85,7 +85,9 @@ dependencies { androidTestImplementation 'junit:junit:4.13.2' }
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     def runtime = variant.runtimeConfiguration
     def check = tasks.register("check${variant.name.capitalize()}HasNoDependencies") {
-        def found = runtime.incoming.resolutionResult.rootComponent.map { it.dependencies*.toString() }
+        // By the files, so that a .jar lying in the project counts as well.
+        def found = runtime.incoming.artifacts.resolvedArtifacts
+                .map { it.collect { artifact -> artifact.id.displayName } }
         doLast {
             if (!found.get().isEmpty()) {
                 throw new GradleException("The app must not have dependencies: ${found.get()}")

@@ -54,8 +54,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.Consumer;
 import javax.crypto.Cipher;
 
@@ -91,7 +93,15 @@ public final class MainActivity extends Activity {
     private LastCopy lastCopy;
     private KeyFileStore keyFile;
 
+    /** Which databases were last opened with the key file: what {@link Vault#id} says of them. */
+    private static final String KEY_FILE_OF = "key_file_of";
+
+    /** The same without saying which database, as the first version noted it. */
     private static final String NEEDS_KEY_FILE = "needs_key_file";
+
+    /** The place of the file the last copy was made from. */
+    private static final String COPY_OF = "copy_of";
+
     private static final String TOLD_WEAK = "told_weak";
 
     /** The file itself while the last copy is shown instead, or null; see {@link #accept}. */
@@ -120,8 +130,17 @@ public final class MainActivity extends Activity {
     private boolean started;
     private Object backCallback;
 
-    /** Counts the attempts to unlock, so that one the user has left behind has no effect. */
-    private int attempt;
+    /**
+     * Counts the attempts to unlock, so that one the user has left behind has no effect. Only the
+     * main thread changes it.
+     */
+    private volatile int attempt;
+
+    /** Counts how often everything was removed, so that a thread from before stores nothing. */
+    private volatile int removals;
+
+    /** Held while something is stored or removed for good; see {@link #forgetAll}. */
+    private final Object stored = new Object();
 
     private Thread worker;
 
@@ -260,7 +279,9 @@ public final class MainActivity extends Activity {
         started = false;
         visible--;
         if (entries != null) {
-            lockIn(LOCK_AFTER_LEAVING);
+            // Sooner if something was copied: when the clipboard is emptied, the app locks too.
+            // Noted here as well, for the case that the app is back before the alarm got through.
+            lockIn(Math.min(LOCK_AFTER_LEAVING, ClipboardCleaner.timeLeft()));
             ClipboardCleaner.lockLater(this, LOCK_AFTER_LEAVING);
         } else {
             lock(); // also forgets a password typed halfway
@@ -349,6 +370,7 @@ public final class MainActivity extends Activity {
             // Some file apps only lend the file until the app ends; then it is chosen again.
         }
         Uri before = file();
+        lock(); // first, so that an attempt on the former file has no effect any more
         if (before != null && !before.equals(chosen)) {
             try {
                 getContentResolver().releasePersistableUriPermission(before, read);
@@ -356,14 +378,20 @@ public final class MainActivity extends Activity {
                 // was not a lasting one
             }
         }
+        SharedPreferences.Editor edit = settings.edit().putString("file", chosen.toString());
         if (!chosen.equals(before)) {
             quick.forget();
-            lastCopy.forget();
-            settings.edit().remove(NEEDS_KEY_FILE).remove(TOLD_WEAK).apply();
+            // The last copy and what is known of the key file stay: this may be the same database
+            // in another place, and then an older state of it is still to be noticed. For another
+            // database the copy does not step in, and gives way once that one has been opened;
+            // see open() and remember().
+            if (before != null && !settings.contains(COPY_OF)) {
+                edit.putString(COPY_OF, before.toString()); // a copy made by an earlier version
+            }
             this.<TextView>findViewById(R.id.file).setText("");
         }
-        settings.edit().putString("file", chosen.toString()).apply();
-        lock();
+        edit.apply();
+        showFile();
     }
 
     /**
@@ -372,6 +400,7 @@ public final class MainActivity extends Activity {
      */
     private void useKeyFile(Uri chosen) {
         int mine = attempt;
+        int removed = removals;
         busy(true);
         new Thread(
                         () -> {
@@ -387,7 +416,12 @@ public final class MainActivity extends Activity {
                                     throw new IOException();
                                 }
                                 key = KeyFile.key(bytes);
-                                keyFile.store(key);
+                                synchronized (stored) {
+                                    if (removed != removals) {
+                                        throw new IOException(); // nothing is to stay
+                                    }
+                                    keyFile.store(key);
+                                }
                                 if (keyFile.isSoftware()) {
                                     message = R.string.key_file_set_software;
                                 }
@@ -546,10 +580,10 @@ public final class MainActivity extends Activity {
                     if (vault != null) {
                         vault.forget();
                     }
-                    first = first == null ? e : first;
                     if (!isWrongKey(message(e.reason()))) {
-                        break;
+                        throw e; // this key fits, so it is the file: that says more
                     }
+                    first = first == null ? e : first;
                 }
             }
             throw first;
@@ -575,28 +609,28 @@ public final class MainActivity extends Activity {
     }
 
     /**
+     * @param mine the attempt this is for
      * @param withKeyFile whether the first key was made with the key file
      */
-    private Outcome open(Uri file, List<byte[]> keys, boolean withKeyFile) {
+    private Outcome open(int mine, Uri file, List<byte[]> keys, boolean withKeyFile) {
         byte[] bytes = null;
         int error;
         try {
             bytes = readFile(file);
             Outcome now = Outcome.of(bytes, keys, withKeyFile);
+            String id = now.vault().id();
             boolean isOlder = lastCopy.isOlder(bytes, now.vault());
             // Whoever can write to the place the file comes from could bring back a state from
             // before the key file, which the password alone opens.
-            boolean isKeyFileLost =
-                    settings.getBoolean(NEEDS_KEY_FILE, false)
-                            && !now.withKeyFile();
+            boolean isKeyFileLost = neededKeyFile(id) && !now.withKeyFile();
             if (isOlder || isKeyFileLost) {
                 int warning = isKeyFileLost ? R.string.key_file_lost : R.string.older;
-                Outcome last = openLast(keys, withKeyFile, null);
+                Outcome last = id.equals(lastCopy.id()) ? openLast(keys, withKeyFile, null) : null;
                 return last == null
                         ? now.with(warning, bytes, null)
                         : last.with(warning, bytes, now);
             }
-            remember(bytes, now.vault(), now.withKeyFile());
+            remember(mine, file, bytes, now.vault(), now.withKeyFile());
             return now;
         } catch (KdbxException e) {
             error = message(e.reason());
@@ -605,7 +639,11 @@ public final class MainActivity extends Activity {
         } catch (OutOfMemoryError | StackOverflowError e) {
             return Outcome.failed(R.string.error_memory);
         }
-        if (error != R.string.error_memory && error != R.string.error_unsupported) {
+        // What could not be opened does not say which database it is. So the copy only steps in
+        // for the place it was made from, and not for another database chosen since.
+        if (error != R.string.error_memory
+                && error != R.string.error_unsupported
+                && file.toString().equals(settings.getString(COPY_OF, file.toString()))) {
             Outcome last = openLast(keys, withKeyFile, bytes);
             if (last != null) {
                 return last.with(isWrongKey(error) ? R.string.changed : R.string.old_copy, null, null);
@@ -624,13 +662,57 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void remember(byte[] database, Vault vault, boolean withKeyFile) {
-        try {
-            lastCopy.write(database, vault);
-        } catch (IOException e) {
-            // then without; the file itself is there
+    /** Whether this database was last opened with the key file. */
+    private boolean neededKeyFile(String id) {
+        return databasesWithKeyFile().contains(id);
+    }
+
+    /** A set of its own, which may be changed. */
+    private Set<String> databasesWithKeyFile() {
+        Set<String> all = new HashSet<>(settings.getStringSet(KEY_FILE_OF, Set.of()));
+        if (settings.getBoolean(NEEDS_KEY_FILE, false) && lastCopy.id() != null) {
+            all.add(lastCopy.id()); // noted by an earlier version, together with the copy
         }
-        settings.edit().putBoolean(NEEDS_KEY_FILE, withKeyFile).apply();
+        return all;
+    }
+
+    /**
+     * From now on this state is the newest one, and the copy. Not if the attempt was given up in
+     * the meantime: the user may just have removed everything.
+     *
+     * @param from where the file is
+     */
+    private void remember(int mine, Uri from, byte[] database, Vault vault, boolean withKeyFile) {
+        synchronized (stored) {
+            if (mine != attempt) {
+                return;
+            }
+            String id = vault.id();
+            boolean isOther = !id.equals(lastCopy.id());
+            Set<String> ids = databasesWithKeyFile(); // before the copy is another database's
+            try {
+                lastCopy.write(database, vault);
+            } catch (IOException e) {
+                // then without; the file itself is there
+                if (isOther) {
+                    lastCopy.forgetCopy(); // what is left is not a copy of this database
+                }
+            }
+            if (withKeyFile) {
+                ids.add(id);
+            } else {
+                ids.remove(id);
+            }
+            SharedPreferences.Editor edit =
+                    settings.edit()
+                            .putString(COPY_OF, from.toString())
+                            .remove(NEEDS_KEY_FILE)
+                            .putStringSet(KEY_FILE_OF, ids);
+            if (isOther) {
+                edit.remove(TOLD_WEAK); // said of another database
+            }
+            edit.apply();
+        }
     }
 
     /** The user says that the file is right: an older state, or one without the key file. */
@@ -645,7 +727,7 @@ public final class MainActivity extends Activity {
         if (file.other() != null) {
             vault.forget();
         }
-        remember(file.file(), now.vault(), now.withKeyFile());
+        remember(attempt, file(), file.file(), now.vault(), now.withKeyFile());
         show(now.with(0, null, null));
     }
 
@@ -681,7 +763,7 @@ public final class MainActivity extends Activity {
         worker =
                 new Thread(
                         () -> {
-                            Outcome outcome = open(file, keys, withKeyFile);
+                            Outcome outcome = open(mine, file, keys, withKeyFile);
                             byte[] right = keys.remove(outcome.key());
                             keys.forEach(one -> Arrays.fill(one, (byte) 0));
                             handler.post(() -> unlocked(mine, outcome, right, quickly));
@@ -801,20 +883,25 @@ public final class MainActivity extends Activity {
 
     private void forgetAll() {
         lock();
-        Uri file = file();
-        if (file != null) {
-            try {
-                getContentResolver()
-                        .releasePersistableUriPermission(
-                                file, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (SecurityException e) {
-                // was not a lasting one
+        // A thread that is just storing something finishes first, and its work is removed too.
+        // One that comes later sees the counters and stores nothing.
+        synchronized (stored) {
+            removals++;
+            Uri file = file();
+            if (file != null) {
+                try {
+                    getContentResolver()
+                            .releasePersistableUriPermission(
+                                    file, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (SecurityException e) {
+                    // was not a lasting one
+                }
             }
+            quick.forget();
+            keyFile.forget();
+            lastCopy.forget();
+            settings.edit().clear().commit(); // on disk before the app says that it is gone
         }
-        quick.forget();
-        keyFile.forget();
-        lastCopy.forget();
-        settings.edit().clear().apply();
         showFile();
     }
 

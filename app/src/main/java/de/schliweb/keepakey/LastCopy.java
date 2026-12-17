@@ -29,9 +29,19 @@ final class LastCopy {
     /** Which database and the date of its last change, then the hash of every state seen. */
     private final File states;
 
+    /**
+     * The same of the databases that were open before the one the copy is of, each in a file of
+     * its own. So an older state of one of them is still noticed after another was opened.
+     */
+    private final File folder;
+
+    private static final String OTHER = "states-";
+    private static final int OTHERS = 20;
+
     LastCopy(Context context) {
-        file = new File(context.getNoBackupFilesDir(), "last.kdbx");
-        states = new File(context.getNoBackupFilesDir(), "states.txt");
+        folder = context.getNoBackupFilesDir();
+        file = new File(folder, "last.kdbx");
+        states = new File(folder, "states.txt");
     }
 
     synchronized byte[] read() throws IOException {
@@ -41,25 +51,30 @@ final class LastCopy {
         return Files.readAllBytes(file.toPath());
     }
 
+    /** Which database it is of, as {@link Vault#id} says; null if there is none. */
+    synchronized String id() {
+        List<String> known = states();
+        return known.isEmpty() ? null : known.get(0);
+    }
+
     /** Whether a newer one was already open here. */
     synchronized boolean isOlder(byte[] database, Vault vault) {
-        List<String> known = states();
+        List<String> known = states(vault.id());
         if (known.size() < 3) {
             return false;
         }
         String state = hash(database);
-        if (known.contains(state)) {
+        if (known.subList(2, known.size()).contains(state)) {
             return !known.get(known.size() - 1).equals(state);
         }
-        if (!known.get(0).equals(vault.id())) {
-            return false;
+        Instant last;
+        try {
+            last = Instant.parse(known.get(1));
+        } catch (DateTimeException e) {
+            return false; // the newest one had no date either ("null"): nothing to compare with
         }
         Instant changed = vault.lastChange();
-        try {
-            return changed == null || changed.isBefore(Instant.parse(known.get(1)));
-        } catch (DateTimeException e) {
-            return false;
-        }
+        return changed == null || changed.isBefore(last);
     }
 
     /** From now on this is the newest one. */
@@ -68,17 +83,55 @@ final class LastCopy {
         if (!Arrays.equals(last, database)) {
             replace(file, database);
         }
-        List<String> known = states();
+        List<String> before = states();
+        // The states of another database say nothing about this one: they are put aside, and
+        // what was put aside of this one comes back.
+        List<String> known = states(vault.id());
+        boolean isOther = !before.isEmpty() && !before.get(0).equals(vault.id());
+        if (isOther && before.size() > 2) {
+            replace(other(before.get(0)), String.join("\n", before).getBytes(StandardCharsets.UTF_8));
+        }
         String state = hash(database);
         Instant changed = vault.lastChange();
-        List<String> seen =
-                new ArrayList<>(known.subList(Math.min(2, known.size()), known.size()));
+        List<String> seen = new ArrayList<>(known.subList(Math.min(2, known.size()), known.size()));
         seen.remove(state);
         seen.add(state);
         List<String> lines = new ArrayList<>(List.of(vault.id(), "" + changed));
         lines.addAll(seen.subList(Math.max(0, seen.size() - KNOWN_STATES), seen.size()));
-        if (!lines.equals(known)) {
+        if (!lines.equals(before)) {
             replace(states, String.join("\n", lines).getBytes(StandardCharsets.UTF_8));
+        }
+        other(vault.id()).delete(); // if it was put aside: it is in the list now
+        keepNewestOthers();
+    }
+
+    /** What is known of this database: with the copy, or put aside; empty if nothing. */
+    private List<String> states(String id) {
+        List<String> known = states();
+        if (!known.isEmpty() && known.get(0).equals(id)) {
+            return known;
+        }
+        try {
+            List<String> aside = Files.readAllLines(other(id).toPath());
+            return !aside.isEmpty() && aside.get(0).equals(id) ? aside : List.of();
+        } catch (IOException e) {
+            return List.of();
+        }
+    }
+
+    /** The name tells nothing about the database to who sees the folder. */
+    private File other(String id) {
+        return new File(folder, OTHER + hash(id.getBytes(StandardCharsets.UTF_8)).substring(0, 32) + ".txt");
+    }
+
+    private void keepNewestOthers() {
+        File[] all = folder.listFiles((in, name) -> name.startsWith(OTHER));
+        if (all == null || all.length <= OTHERS) {
+            return;
+        }
+        Arrays.sort(all, (one, two) -> Long.compare(two.lastModified(), one.lastModified()));
+        for (int i = OTHERS; i < all.length; i++) {
+            all[i].delete();
         }
     }
 
@@ -109,8 +162,21 @@ final class LastCopy {
         }
     }
 
+    /** Everything, also what is known of the databases opened before. */
     synchronized void forget() {
+        forgetCopy();
+        File[] others = folder.listFiles((in, name) -> name.startsWith(OTHER));
+        for (File one : others == null ? new File[0] : others) {
+            one.delete(); // also one left behind while writing: it begins the same
+        }
+    }
+
+    /** Only the copy and what is known of its database. */
+    synchronized void forgetCopy() {
         file.delete();
         states.delete();
+        // Left behind if the app ended while writing.
+        new File(file.getPath() + ".new").delete();
+        new File(states.getPath() + ".new").delete();
     }
 }

@@ -64,7 +64,7 @@ final class Hardware {
                     ? info.getSecurityLevel() == KeyProperties.SECURITY_LEVEL_SOFTWARE
                     : !info.isInsideSecureHardware();
         } catch (GeneralSecurityException e) {
-            return false;
+            return true; // not known; better a needless hint than none
         }
     }
 }

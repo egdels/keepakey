@@ -16,11 +16,14 @@ import java.lang.ref.WeakReference;
 /**
  * Copies a value and empties the clipboard again a little later, and locks the app some time after
  * it was left. Android freezes apps in the background, and their timers with them; an alarm gets
- * through, but only about one a minute, so there is a single one for both.
+ * through, but only about one a minute. So the earlier of the two does both: emptying also locks
+ * an app that was left. They are two alarms all the same: the one for emptying has to outlive the
+ * process, which ends once locked, and nothing a later process does about locking may touch it.
  */
 public final class ClipboardCleaner extends BroadcastReceiver {
     private static final long DELAY = 30_000;
-    private static final String CLEAR = "clear";
+    private static final String CLEAR = "de.schliweb.keepakey.CLEAR";
+    private static final String LOCK = "de.schliweb.keepakey.LOCK";
     private static final Handler HANDLER = new Handler(Looper.getMainLooper());
     private static final Runnable CLEARING = ClipboardCleaner::clearNow;
 
@@ -44,14 +47,21 @@ public final class ClipboardCleaner extends BroadcastReceiver {
         clearAt = SystemClock.elapsedRealtime() + DELAY;
         HANDLER.removeCallbacks(CLEARING);
         HANDLER.postDelayed(CLEARING, DELAY);
-        setAlarm();
+        setAlarm(CLEAR, clearAt);
+    }
+
+    /** How long until the clipboard is emptied, and the app locked if it was left by then. */
+    static long timeLeft() {
+        return clearAt == 0
+                ? Long.MAX_VALUE
+                : Math.max(0, clearAt - SystemClock.elapsedRealtime());
     }
 
     static void lockLater(MainActivity activity, long delay) {
         app = activity.getApplicationContext();
         left = new WeakReference<>(activity);
         lockAt = SystemClock.elapsedRealtime() + delay;
-        setAlarm();
+        setAlarm(LOCK, lockAt);
     }
 
     static void lockNoMore(MainActivity activity) {
@@ -62,21 +72,25 @@ public final class ClipboardCleaner extends BroadcastReceiver {
         left = new WeakReference<>(null);
         if (lockAt != 0) {
             lockAt = 0;
-            setAlarm();
+            setAlarm(LOCK, 0);
         }
     }
 
-    /** For whichever comes first; by then both are done. */
-    private static void setAlarm() {
+    /**
+     * The action tells the two alarms apart, for Android as well: setting or cancelling the one
+     * leaves the other alone, also one that an earlier process has set.
+     *
+     * @param at 0 to cancel it
+     */
+    private static void setAlarm(String what, long at) {
         AlarmManager alarms = app.getSystemService(AlarmManager.class);
-        long at = Math.min(clearAt == 0 ? Long.MAX_VALUE : clearAt, lockAt == 0 ? Long.MAX_VALUE : lockAt);
         PendingIntent alarm =
                 PendingIntent.getBroadcast(
                         app,
                         0,
-                        new Intent(app, ClipboardCleaner.class).putExtra(CLEAR, clearAt != 0),
-                        PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        if (at == Long.MAX_VALUE) {
+                        new Intent(app, ClipboardCleaner.class).setAction(what),
+                        PendingIntent.FLAG_IMMUTABLE);
+        if (at == 0) {
             alarms.cancel(alarm);
         } else {
             alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, alarm);
@@ -85,25 +99,33 @@ public final class ClipboardCleaner extends BroadcastReceiver {
 
     /**
      * In the background an app may not look at the clipboard, so it is emptied without knowing
-     * whether the value is still in there.
+     * whether the value is still in there. An app that was left is locked as well: the value had
+     * its time to be pasted elsewhere.
      */
     private static void clearNow() {
         HANDLER.removeCallbacks(CLEARING);
         clearAt = 0;
         app.getSystemService(ClipboardManager.class).clearPrimaryClip();
-        setAlarm();
+        setAlarm(CLEAR, 0);
+        lockIfLeft();
+    }
+
+    private static void lockIfLeft() {
+        MainActivity activity = left.get();
+        if (activity != null) {
+            activity.lock();
+        }
     }
 
     @Override
     public void onReceive(Context context, Intent intent) {
         app = context.getApplicationContext();
-        // What the app knows counts; if it was ended in between, what the alarm says.
-        if (clearAt != 0 || (lockAt == 0 && intent.getBooleanExtra(CLEAR, false))) {
+        // The alarm to empty counts even if this process knows of nothing copied: an earlier one
+        // may have set it.
+        if (CLEAR.equals(intent.getAction())) {
             clearNow();
-        }
-        MainActivity activity = left.get();
-        if (activity != null) {
-            activity.lock();
+        } else {
+            lockIfLeft();
         }
     }
 }
