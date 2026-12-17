@@ -17,6 +17,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.AclEntry;
 import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
@@ -95,13 +96,14 @@ public final class VaultFile {
     private static final String CAME_BACK = "older.txt";
     private static final String LAST = "last.txt";
     private static final String ORIGIN = "database.txt";
+    private static final String KEY_FILE = "keyfile.txt";
     private static final String LOCK = "lock";
 
     /** The last line of the list; without it the list was cut off. */
     private static final String END = "end";
 
     private static final String TEMPORARY = ".keepakey";
-    private static final String TEMPORARY_COPY = "copy";
+    static final String TEMPORARY_COPY = "copy";
 
     /** After that time nobody is writing into it any more. */
     private static final Duration LEFT_OVER = Duration.ofHours(1);
@@ -505,6 +507,7 @@ public final class VaultFile {
 
     private boolean keep(byte[] data, Instant now, Occasion occasion) throws IOException {
         synchronized (VaultFile.class) { // one that was given up may not be done yet
+            makePrivateFolder(backups.getParent()); // its name says which databases there are
             makePrivateFolder(backups);
             try (FileChannel channel =
                     FileChannel.open(
@@ -711,7 +714,7 @@ public final class VaultFile {
     }
 
     /** There in one step and complete, or not at all; also after a power cut. */
-    private static void writeNew(Path place, byte[] data) throws IOException {
+    static void writeNew(Path place, byte[] data) throws IOException {
         Path fresh = Files.createTempFile(place.getParent(), TEMPORARY_COPY, ".tmp");
         try {
             writeThrough(fresh, data);
@@ -763,13 +766,60 @@ public final class VaultFile {
         delete(backups.resolve(CAME_BACK));
     }
 
-    /** Creates a folder that only the user may look into. */
-    public static void makePrivateFolder(Path folder) throws IOException {
-        Files.createDirectories(folder);
+    // ------------------------------------------------------------ the key file
+
+    /**
+     * The name of the key file this database needed when it was last opened here, or null. Kept
+     * with the copies and not only in the settings: those forget it with every other database.
+     */
+    public String keyFileNeeded() {
+        String own = line(KEY_FILE);
+        if (!own.isEmpty()) {
+            return own;
+        }
+        for (Path folder : relatives()) {
+            List<String> lines = lines(folder.resolve(KEY_FILE));
+            if (!lines.isEmpty() && !lines.getFirst().isEmpty()) {
+                return lines.getFirst();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @param name of the key file that opened it; null once the user has said that it was removed
+     */
+    public void setKeyFileNeeded(String name) {
         try {
-            Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwx------"));
+            if (name == null) {
+                delete(backups.resolve(KEY_FILE));
+                for (Path folder : relatives()) {
+                    delete(folder.resolve(KEY_FILE));
+                }
+            } else if (!name.isBlank() && !name.equals(line(KEY_FILE))) {
+                makePrivateFolder(backups.getParent());
+                makePrivateFolder(backups);
+                write(KEY_FILE, List.of(name.lines().findFirst().orElse(name)));
+            }
+        } catch (IOException e) {
+            // then only the settings know
+        }
+    }
+
+    /**
+     * Creates a folder that only the user may look into. Those above it that are not there yet
+     * are made the same way, and none of them is open to others for a moment.
+     */
+    public static void makePrivateFolder(Path folder) throws IOException {
+        Set<PosixFilePermission> own = PosixFilePermissions.fromString("rwx------");
+        FileAttribute<Set<PosixFilePermission>> fromTheStart =
+                PosixFilePermissions.asFileAttribute(own);
+        try {
+            Files.createDirectories(folder, fromTheStart);
+            Files.setPosixFilePermissions(folder, own); // one that was there before
         } catch (UnsupportedOperationException e) {
             // Windows: what is in the user's profile is private already
+            Files.createDirectories(folder);
         }
     }
 }

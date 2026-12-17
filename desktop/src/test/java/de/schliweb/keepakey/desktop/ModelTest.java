@@ -21,6 +21,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
@@ -667,5 +668,198 @@ public class ModelTest {
         run(() -> model.create(NEW_PASSWORD.toCharArray(), backups, view.said::add));
         assertEquals(List.of(text("create.failed"), text("create.backups")), view.said);
         assertFalse(Files.exists(backups));
+    }
+
+    /**
+     * Whoever controls the share has no key, but could add to an old state behind its end. That
+     * must not open: its hash would be one never seen, and so no older state.
+     */
+    @Test
+    public void anOldStateWithSomethingAddedIsNotTakenForANewOne() throws Exception {
+        byte[] old = Files.readAllBytes(file);
+        change("Postfach", "zwei");
+        save();
+        run(model::lock);
+        byte[] longer = Arrays.copyOf(old, old.length + 1);
+        Files.write(file, longer);
+        view.said.clear();
+        unlock(PASSWORD);
+        assertFalse(model.isOpen());
+        assertEquals(text("error.damaged"), model.message());
+        Files.write(file, old);
+        unlock(PASSWORD);
+        assertTrue(model.isOpen());
+        assertEquals("the old one itself is known", List.of(text("older.title")), view.said);
+        assertTrue(model.file.isCertainlyOlder());
+    }
+
+    /** The settings know one key file only, and forget it with every other database. */
+    @Test
+    public void aStateFromBeforeTheKeyFileIsNoticedAfterAnotherDatabase() throws Exception {
+        byte[] old = Files.readAllBytes(file);
+        addKeyFile();
+        run(model::lock);
+        Path other = temporary.newFolder("Anderswo").toPath().resolve("b.kdbx");
+        Vault another = Vault.create("b", Vault.key(OTHER.toCharArray(), null), Instant.now());
+        Files.write(other, another.encoded());
+        run(() -> model.choose(other));
+        unlock(OTHER);
+        assertTrue(view.said.toString(), model.canEdit());
+        run(() -> model.choose(file));
+        assertNull("forgotten there", model.keyFile());
+        Files.write(file, old);
+        view.said.clear();
+        unlock(PASSWORD);
+        assertTrue(model.isOpen());
+        assertTrue(view.said.toString(), view.said.contains(text("factor.title")));
+        assertFalse(model.canEdit());
+        run(model::lock);
+        unlock(PASSWORD);
+        assertFalse("asked until it is answered", model.canEdit());
+        run(view.yes);
+        run(model::lock);
+        view.said.clear();
+        unlock(PASSWORD);
+        assertFalse(view.said.toString(), view.said.contains(text("factor.title")));
+    }
+
+    @Test
+    public void aStateFromBeforeTheKeyFileIsNoticedWithoutTheSettings() throws Exception {
+        byte[] old = Files.readAllBytes(file);
+        addKeyFile();
+        run(model::lock);
+        Path app = temporary.getRoot().toPath().resolve("App");
+        Files.delete(app.resolve("settings.properties"));
+        fx(
+                () -> {
+                    model = new Model(new Settings(app), view);
+                    model.choose(file);
+                    return null;
+                });
+        assertNull(model.keyFile());
+        unlock(PASSWORD);
+        assertFalse("it does need the key file", model.isOpen());
+        Files.write(file, old);
+        view.said.clear();
+        unlock(PASSWORD);
+        assertTrue(view.said.toString(), view.said.contains(text("factor.title")));
+        assertFalse(model.canEdit());
+    }
+
+    /** A key file removed on purpose is not asked about. */
+    @Test
+    public void aRemovedKeyFileIsNotAskedAbout() throws Exception {
+        addKeyFile();
+        run(() -> model.removeKeyFile(PASSWORD.toCharArray(), view.said::add));
+        assertFalse(model.usesKeyFile());
+        run(model::lock);
+        view.said.clear();
+        unlock(PASSWORD);
+        assertTrue(view.said.toString(), model.canEdit());
+        assertFalse(view.said.contains(text("factor.title")));
+    }
+
+    /**
+     * On a share that takes long. Read before the last writing is done, the file would be the old
+     * one, and the next saving would meet the last one.
+     */
+    @Test
+    public void unlockingWaitsForWhatIsStillBeingWritten() throws Exception {
+        String id = entry(model.entries(), "Postfach").id();
+        CountDownLatch isHeld = new CountDownLatch(1);
+        Thread holder =
+                new Thread(
+                        () -> {
+                            synchronized (VaultFile.class) {
+                                isHeld.countDown();
+                                try {
+                                    Thread.sleep(1500);
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                        });
+        holder.start();
+        isHeld.await();
+        fx(
+                () -> {
+                    model.trash(id, null);
+                    return null;
+                });
+        while (fx(() -> model.isEncrypting())) {
+            Thread.sleep(5);
+        }
+        fx(
+                () -> {
+                    model.lock();
+                    assertTrue(model.isSaving());
+                    assertFalse(model.waitsForSaving());
+                    model.unlock(PASSWORD.toCharArray());
+                    assertTrue(model.waitsForSaving());
+                    return null;
+                });
+        while (fx(() -> model.isBusy())) {
+            Thread.sleep(10);
+        }
+        assertTrue(model.isOpen());
+        assertNull("what was written last is what is shown", entry(model.entries(), "Postfach"));
+        assertFalse(model.isSaving());
+        beginNew("Danach");
+        save();
+        assertEquals(List.of(), view.said);
+        assertNull(entry(disk(PASSWORD).entries(), "Postfach"));
+        assertNotNull(entry(disk(PASSWORD).entries(), "Danach"));
+    }
+
+    /** The share does not answer for long: the waiting can be given up. */
+    @Test
+    public void waitingForTheLastWritingCanBeGivenUp() throws Exception {
+        String id = entry(model.entries(), "Postfach").id();
+        CountDownLatch isHeld = new CountDownLatch(1);
+        CountDownLatch isOver = new CountDownLatch(1);
+        Thread holder =
+                new Thread(
+                        () -> {
+                            synchronized (VaultFile.class) {
+                                isHeld.countDown();
+                                try {
+                                    isOver.await();
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                        });
+        holder.start();
+        isHeld.await();
+        try {
+            fx(
+                    () -> {
+                        model.trash(id, null);
+                        return null;
+                    });
+            while (fx(() -> model.isEncrypting())) {
+                Thread.sleep(5);
+            }
+            fx(
+                    () -> {
+                        model.lock();
+                        model.unlock(PASSWORD.toCharArray());
+                        return null;
+                    });
+            Thread.sleep(300);
+            fx(
+                    () -> {
+                        assertTrue(model.isBusy());
+                        model.lock(); // "Cancel"
+                        assertFalse(model.isBusy() || model.isOpen());
+                        return null;
+                    });
+        } finally {
+            isOver.countDown();
+        }
+        holder.join();
+        unlock(PASSWORD);
+        assertTrue(model.isOpen());
+        assertNull(entry(model.entries(), "Postfach"));
     }
 }

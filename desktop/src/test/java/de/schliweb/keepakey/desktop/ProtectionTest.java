@@ -1,6 +1,7 @@
 package de.schliweb.keepakey.desktop;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.lang.foreign.Arena;
@@ -71,5 +72,19 @@ public class ProtectionTest {
 
     private static boolean isWindows() {
         return System.getProperty("os.name").toLowerCase(Locale.ROOT).startsWith("win");
+    }
+
+    /** E.g. at the system's limit for such pages, long after the start. */
+    @Test
+    public void aPageTheSystemRefusesIsSaid() {
+        try {
+            assertTrue(Protection.canLock());
+            Protection.page(page -> false).putInt(0, 42); // used all the same
+            assertFalse(Protection.locksAll());
+            Protection.lockedPage();
+            assertFalse("and stays said", Protection.locksAll());
+        } finally {
+            Protection.forgetOpenPages();
+        }
     }
 }

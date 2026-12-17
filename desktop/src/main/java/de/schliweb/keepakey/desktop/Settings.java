@@ -1,12 +1,11 @@
 package de.schliweb.keepakey.desktop;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.Locale;
 import java.util.Properties;
 
@@ -113,16 +112,12 @@ final class Settings {
         }
         try {
             VaultFile.makePrivateFolder(folder);
-            VaultFile.removeLeftOvers(folder, "settings");
-            Path fresh = Files.createTempFile(folder, "settings", ".tmp");
-            try (OutputStream out = Files.newOutputStream(fresh)) {
-                values.store(out, null);
-            }
-            Files.move(
-                    fresh,
-                    store(),
-                    StandardCopyOption.ATOMIC_MOVE,
-                    StandardCopyOption.REPLACE_EXISTING);
+            VaultFile.removeLeftOvers(folder, VaultFile.TEMPORARY_COPY);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            values.store(out, null);
+            // Also after a power cut it is the old one or the new one, never an empty one: with
+            // it the app would forget that the database has a key file.
+            VaultFile.writeNew(store(), out.toByteArray());
         } catch (IOException e) {
             // then it has to be chosen again the next time
         }

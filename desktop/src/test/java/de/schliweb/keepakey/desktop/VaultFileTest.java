@@ -333,4 +333,54 @@ public class VaultFileTest {
         read("X", -999);
         assertTrue(file.hasComeBack());
     }
+
+    /** Their names say which databases there are, so not even the first moment is open. */
+    @Test
+    public void theFoldersForTheCopiesArePrivate() throws Exception {
+        assumeTrue(isPosix());
+        Path app = temporary.getRoot().toPath().resolve("App");
+        VaultFile first = new VaultFile(file.path(), app.resolve("Backups"));
+        first.read();
+        first.keep("alt".getBytes(), NOW);
+        for (Path one : List.of(app, app.resolve("Backups"), first.backups())) {
+            assertEquals(
+                    one.toString(),
+                    "rwx------",
+                    PosixFilePermissions.toString(Files.getPosixFilePermissions(one)));
+        }
+        // One from a version before this one, made the way the system makes them.
+        Files.setPosixFilePermissions(
+                app.resolve("Backups"), PosixFilePermissions.fromString("rwxr-xr-x"));
+        first.keep("neu".getBytes(), NOW);
+        assertEquals(
+                "rwx------",
+                PosixFilePermissions.toString(
+                        Files.getPosixFilePermissions(app.resolve("Backups"))));
+    }
+
+    @Test
+    public void theKeyFileIsRememberedWithTheCopies() throws Exception {
+        assertEquals(null, file.keyFileNeeded());
+        file.setKeyFileNeeded("a.keyx"); // also before there is a copy
+        assertEquals("a.keyx", file.keyFileNeeded());
+        VaultFile again = new VaultFile(file.path(), file.backups().getParent());
+        assertEquals("a.keyx", again.keyFileNeeded());
+        VaultFile other = new VaultFile(folder.resolve("andere.kdbx"), file.backups().getParent());
+        assertEquals("every database has its own", null, other.keyFileNeeded());
+        file.setKeyFileNeeded(null);
+        assertEquals(null, again.keyFileNeeded());
+    }
+
+    /** E.g. under another drive letter. */
+    @Test
+    public void theKeyFileIsRememberedInAnotherPlace() throws Exception {
+        read("N", 0);
+        file.setKeyFileNeeded("a.keyx");
+        VaultFile moved = new VaultFile(folder.resolve("woanders.kdbx"), file.backups().getParent());
+        assertEquals("not known to be the same yet", null, moved.keyFileNeeded());
+        moved.describe("eins", NOW);
+        assertEquals("a.keyx", moved.keyFileNeeded());
+        moved.setKeyFileNeeded(null);
+        assertEquals("removed is removed everywhere", null, file.keyFileNeeded());
+    }
 }

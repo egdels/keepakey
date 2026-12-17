@@ -13,6 +13,7 @@ import java.lang.foreign.SymbolLookup;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.function.Predicate;
 
 /**
  * What the systems offer against other programs of the same user, and against memory being written
@@ -30,18 +31,43 @@ final class Protection {
 
     private static boolean keyboardIsPrivate;
 
+    /** Some page could not be locked; it stays so, because the page is used for good. */
+    private static volatile boolean hasOpenPage;
+
     private Protection() {}
 
-    /** A page that stays in memory when the system writes others to disk because it is short. */
+    /**
+     * A page that stays in memory when the system writes others to disk because it is short. If
+     * the system refuses, e.g. because its limit is reached, the page is used all the same, and
+     * {@link #locksAll} says so.
+     */
     static ByteBuffer lockedPage() {
+        return page(Protection::lock);
+    }
+
+    /** @param system the tests put one in its place that refuses */
+    static ByteBuffer page(Predicate<MemorySegment> system) {
         MemorySegment page = Arena.global().allocate(PAGE, PAGE);
-        lock(page);
+        if (!system.test(page)) {
+            hasOpenPage = true;
+        }
         return page.asByteBuffer();
     }
 
-    /** Whether the system lets this app have such a page at all. */
+    /** Whether the system lets this app have such a page at all; asked before the first key. */
     static boolean canLock() {
-        return lock(Arena.global().allocate(PAGE, PAGE));
+        lockedPage();
+        return locksAll();
+    }
+
+    /** False as soon as a key lies where the system may write it to disk. */
+    static boolean locksAll() {
+        return !hasOpenPage;
+    }
+
+    /** For the tests. */
+    static void forgetOpenPages() {
+        hasOpenPage = false;
     }
 
     /** Returns false if the system does not allow it. */

@@ -72,7 +72,11 @@ final class SealedDraft {
     private final byte[] nonce = new byte[12];
     private final byte[] sealed;
 
-    /** Once the password it belongs to has been entered. */
+    /**
+     * Once the password it belongs to has been entered. It lies open in memory: while the app is
+     * locked there is no database whose key could encrypt it. So it is not kept for long, see
+     * {@link #close}.
+     */
     private volatile byte[] found;
 
     SealedDraft(Editing editing, Key key) {
@@ -95,6 +99,7 @@ final class SealedDraft {
     boolean unseal(byte[] databaseKey) {
         byte[] key = Vault.stretch(databaseKey, salt);
         if (open(key) == null) {
+            Arrays.fill(key, (byte) 0);
             return false;
         }
         found = key;

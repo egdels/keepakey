@@ -86,10 +86,14 @@ final class Model {
     private final View view;
     private ExecutorService worker = makeWorker();
 
-    /** Was writing when the app locked, and goes on until that is done. */
-    private ExecutorService unfinished;
+    /** Was writing to {@code place} when the app locked, and goes on until that is done. */
+    private record Unfinished(ExecutorService worker, Path place, long since) {
+        boolean isRunning() {
+            return !worker.isTerminated();
+        }
+    }
 
-    private long unfinishedSince;
+    private final List<Unfinished> unfinished = new ArrayList<>();
 
     /** Counts the lockings, so that what was started before one has no effect after it. */
     private int attempt;
@@ -162,10 +166,22 @@ final class Model {
 
     /** Something is still on its way to the disk, also if the app has locked since. */
     boolean isSaving() {
+        long now = System.nanoTime();
         return isWriting()
-                || unfinished != null
-                        && !unfinished.isTerminated()
-                        && System.nanoTime() - unfinishedSince < 30_000_000_000L;
+                || unfinished.stream()
+                        .anyMatch(one -> one.isRunning() && now - one.since < 30_000_000_000L);
+    }
+
+    /** Unlocking has to wait for what was being written to this file when the app locked. */
+    boolean waitsForSaving() {
+        return busy && !isOpen() && !stillWriting(path).isEmpty();
+    }
+
+    private List<ExecutorService> stillWriting(Path place) {
+        return unfinished.stream()
+                .filter(one -> one.isRunning() && one.place.equals(place))
+                .map(Unfinished::worker)
+                .toList();
     }
 
     /** Also while locked there may be something that should not stay for long. */
@@ -176,12 +192,18 @@ final class Model {
     /** What is being written is written to the end; nothing else is waited for. */
     void close() {
         boolean waits = busy && isOpen() || isSaving();
-        int seconds = isSaving() ? 20 : 2;
-        ExecutorService last = busy ? worker : unfinished;
+        long until = System.nanoTime() + (isSaving() ? 20_000_000_000L : 2_000_000_000L);
+        List<ExecutorService> last = new ArrayList<>();
+        if (busy) {
+            last.add(worker);
+        }
+        unfinished.stream().filter(Unfinished::isRunning).forEach(one -> last.add(one.worker));
         lock();
         if (waits) {
             try {
-                last.awaitTermination(seconds, TimeUnit.SECONDS);
+                for (ExecutorService one : last) {
+                    one.awaitTermination(until - System.nanoTime(), TimeUnit.NANOSECONDS);
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
@@ -328,6 +350,7 @@ final class Model {
      */
     void create(char[] password, Path place, Consumer<String> refused) {
         if (busy) {
+            Arrays.fill(password, '\0');
             return;
         }
         Memory.use();
@@ -366,6 +389,7 @@ final class Model {
                         if (!Arrays.equals(there, data)) {
                             throw new IOException("differs");
                         }
+                        source.setKeyFileNeeded(null); // of a former database in this place
                         Opened opened = open(source, there, List.of(key), false, false);
                         isDone = true;
                         return opened;
@@ -474,6 +498,7 @@ final class Model {
             Vault vault,
             List<Entry> entries,
             boolean withKeyFile,
+            String keyFileNeeded,
             SealedDraft.Key draftKey) {
         void forget() {
             vault.forget();
@@ -543,6 +568,7 @@ final class Model {
     /** {@code password} is overwritten. */
     void unlock(char[] password) {
         if (busy || isOpen() || path == null) {
+            Arrays.fill(password, '\0');
             return;
         }
         Memory.use();
@@ -550,11 +576,18 @@ final class Model {
         Path keyFile = settings.keyFile();
         boolean isBackup = backup;
         List<SealedDraft> waiting = List.copyOf(drafts);
+        List<ExecutorService> former = stillWriting(from);
         message = null;
         offersKeyFile = false;
         Typed entered = hold(password);
         run(
                 () -> {
+                    // What was being written when the app locked may still be on its way, on a
+                    // slow share for long. Read before that, the file would be the old one, and
+                    // the next saving would meet the last one. Locking gives the waiting up.
+                    for (ExecutorService one : former) {
+                        one.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS);
+                    }
                     // Reading comes first: no key waits for a share.
                     byte[] second = null;
                     boolean isMissing = false;
@@ -577,6 +610,10 @@ final class Model {
                         }
                         keys.add(Vault.key(entered.take(0), null));
                         opened = open(source, data, keys, second != null, isBackup);
+                        if (opened.withKeyFile && !isBackup) {
+                            // Known from now on, whatever becomes of the settings.
+                            source.setKeyFileNeeded(keyFile.getFileName().toString());
+                        }
                         right = opened.vault.key();
                         unseal(waiting, List.of(right));
                         isDone = true;
@@ -614,7 +651,7 @@ final class Model {
                         return;
                     }
                     show(opened);
-                    askAboutKeyFile();
+                    askAboutKeyFile(opened.keyFileNeeded);
                     view.refresh();
                     greet();
                 });
@@ -663,22 +700,28 @@ final class Model {
      * Whoever controls the share can put a state from before the key file there, and new entries
      * would then be protected by the password alone. Nothing is written until the user says that
      * the key file was removed on purpose.
+     *
+     * @param needed the name of the key file the database needed before, as kept with its copies:
+     *     the settings forget theirs when another database is chosen. Or null
      */
-    private void askAboutKeyFile() {
-        if (backup || usesKeyFile || settings.keyFile() == null) {
+    private void askAboutKeyFile(String needed) {
+        Path known = settings.keyFile();
+        if (backup || usesKeyFile || known == null && needed == null) {
             return;
         }
         isDoubtful = true;
         notice = text("factor.notice");
         int mine = attempt;
+        VaultFile asked = file;
         view.question(
                 text("factor.title"),
-                text("factor.text", settings.keyFile().getFileName()),
+                text("factor.text", known == null ? needed : known.getFileName()),
                 text("factor.yes"),
                 text("factor.no"),
                 () -> {
                     if (mine == attempt) {
                         settings.setKeyFile(null);
+                        asked.setKeyFileNeeded(null);
                         isDoubtful = false;
                         notice = null;
                         view.refresh();
@@ -733,14 +776,15 @@ final class Model {
                     }
                 }
                 boolean withKeyFile = firstIsWithKeyFile && one == keys.getFirst();
+                String needed = isBackup || withKeyFile ? null : source.keyFileNeeded();
                 isDone = true;
-                return new Opened(source, opened, found, withKeyFile, forDrafts);
+                return new Opened(source, opened, found, withKeyFile, needed, forDrafts);
             } catch (KdbxException e) {
+                if (!isWrongKey(e)) {
+                    throw e; // this key fits, so it is the file: that says more
+                }
                 // If none fits, the first one's answer counts.
                 first = first == null ? e : first;
-                if (!isWrongKey(e)) {
-                    break;
-                }
             } finally {
                 if (!isDone && opened != null) {
                     opened.forget();
@@ -864,8 +908,8 @@ final class Model {
             if (isOpen()) {
                 last.shutdown(); // what is being written is written to the end
                 if (writing != null) {
-                    unfinished = last;
-                    unfinishedSince = busySince;
+                    unfinished.removeIf(one -> !one.isRunning());
+                    unfinished.add(new Unfinished(last, path, busySince));
                 }
             } else {
                 last.shutdownNow();
@@ -1386,7 +1430,9 @@ final class Model {
     /** @param refused gets what is wrong */
     void changePassword(char[] current, char[] fresh, Consumer<String> refused) {
         Path keyFile = usesKeyFile ? settings.keyFile() : null;
-        if (busy) {
+        if (busy || !isOpen()) {
+            Arrays.fill(current, '\0');
+            Arrays.fill(fresh, '\0');
             return;
         }
         Typed entered = hold(current, fresh);
@@ -1415,8 +1461,10 @@ final class Model {
         Path target = place.toAbsolutePath().normalize();
         Path database = path;
         Path former = settings.keyFile();
+        VaultFile source = file;
         boolean[] isMade = {false};
-        if (busy) {
+        if (busy || !isOpen()) {
+            Arrays.fill(password, '\0');
             return;
         }
         Typed entered = hold(password);
@@ -1448,6 +1496,7 @@ final class Model {
                     }
                     // Before the change, so that the app finds it whatever happens next.
                     settings.setKeyFile(target, database);
+                    source.setKeyFileNeeded(target.getFileName().toString());
                     byte[] both = Vault.key(entered.take(0), second);
                     Arrays.fill(made, (byte) 0);
                     Arrays.fill(second, (byte) 0);
@@ -1471,6 +1520,7 @@ final class Model {
                     }
                     // No database needs it, and it would be in the way of the next attempt.
                     if (isMade[0] && isCertain) {
+                        source.setKeyFileNeeded(null);
                         try {
                             Files.deleteIfExists(target);
                         } catch (IOException e) {
@@ -1532,7 +1582,9 @@ final class Model {
 
     void removeKeyFile(char[] password, Consumer<String> refused) {
         Path keyFile = settings.keyFile();
-        if (busy) {
+        VaultFile source = file;
+        if (busy || !isOpen()) {
+            Arrays.fill(password, '\0');
             return;
         }
         Typed entered = hold(password);
@@ -1548,6 +1600,7 @@ final class Model {
                 () -> {
                     usesKeyFile = false;
                     settings.setKeyFile(null);
+                    source.setKeyFileNeeded(null);
                     view.closeDialogs();
                     view.info(text("keyfile.removed.title"), text("keyfile.removed.text"), () -> {});
                 },

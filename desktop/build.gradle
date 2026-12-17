@@ -44,9 +44,8 @@ def onlyJavaFx = tasks.register('onlyJavaFx') {
         it.collect { artifact -> artifact.id.componentIdentifier.displayName }
     }
     doLast {
-        def others = names.get().findAll {
-            !it.startsWith('org.openjfx:javafx-') && it != "project ':core'"
-        }
+        def allowed = modules.collect { "org.openjfx:javafx-$it:$javafx".toString() } + "project ':core'"
+        def others = names.get().findAll { !(it in allowed) }
         if (others) {
             throw new GradleException("Not allowed in the app: $others")
         }

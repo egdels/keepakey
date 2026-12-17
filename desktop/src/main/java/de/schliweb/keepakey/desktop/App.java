@@ -14,6 +14,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.FormatStyle;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import javafx.animation.Animation;
@@ -62,6 +63,9 @@ import javafx.util.Duration;
 /** The window: locked with a field for the password, or the list of entries and one of them. */
 public class App extends Application implements Model.View {
     private static final long LOCK_AFTER = 5 * 60 * 1000;
+
+    /** Time enough to type the present password after the former one. */
+    private static final long FOUND_DRAFT_KEPT = 60 * 1000;
 
     /** The clock ticks every 5 seconds; if it did not, the computer has slept. */
     private static final long SLEPT = 60 * 1000;
@@ -257,7 +261,9 @@ public class App extends Application implements Model.View {
     private boolean lockIfDue() {
         long now = System.currentTimeMillis();
         long idle = Math.max(now - lastInput, (System.nanoTime() - lastInputNanos) / 1_000_000);
-        if (!model.isOpen() && !model.isBusy() && idle > LOCK_AFTER) {
+        // The key of a draft that a former password has found lies open in memory meanwhile.
+        long patience = model.holdsFoundDraft() ? FOUND_DRAFT_KEPT : LOCK_AFTER;
+        if (!model.isOpen() && !model.isBusy() && idle > patience) {
             forgetTyped();
             return false;
         }
@@ -600,8 +606,9 @@ public class App extends Application implements Model.View {
             progress.setPrefSize(28, 28);
             Button cancel = wide(text("cancel"), model::lock);
             cancel.setCancelButton(true);
+            String doing = text(model.waitsForSaving() ? "unlocking.saving" : "unlocking");
             box.getChildren()
-                    .addAll(password, Sheet.label(text("unlocking"), "muted", "middle"), progress, cancel);
+                    .addAll(password, Sheet.label(doing, "muted", "middle"), progress, cancel);
             return box;
         }
         standard = wide(text("unlock"), this::unlock);
@@ -626,7 +633,8 @@ public class App extends Application implements Model.View {
                         model.isBackup()
                                 ? wide(text("backup.back"), model::backToOwnFile)
                                 : wide(text("choose.other"), this::chooseFile));
-        if (isLimited) {
+        // Asked every time: the system may also refuse a page for a key later, at its limit.
+        if (isLimited || !Protection.locksAll()) {
             box.getChildren().add(Sheet.label(text("limited"), "muted", "middle"));
         }
         if (About.isOld()) {
@@ -1246,20 +1254,29 @@ public class App extends Application implements Model.View {
                 text(isUsed ? "keyfile.remove" : "keyfile.create"),
                 () -> {
                     char[] typed = current.getText().toCharArray();
-                    sheet.setError(null);
-                    if (isUsed) {
-                        model.removeKeyFile(typed, sheet::setError);
-                        return;
-                    }
-                    if (!model.isPassword(typed.clone())) {
-                        sheet.setError(text("key.wrong"));
-                        return;
-                    }
-                    String name = model.path().getFileName().toString();
-                    String stem = name.replaceFirst("\\.[^.]*$", "");
-                    File chosen = pick(text("keyfile.create"), null, stem + ".keyx");
-                    if (chosen != null && model.isOpen()) {
-                        model.addKeyFile(typed, chosen.toPath(), sheet::setError);
+                    boolean isHandedOn = false; // the model overwrites what it gets
+                    try {
+                        sheet.setError(null);
+                        if (isUsed) {
+                            isHandedOn = true;
+                            model.removeKeyFile(typed, sheet::setError);
+                            return;
+                        }
+                        if (!model.isPassword(typed.clone())) {
+                            sheet.setError(text("key.wrong"));
+                            return;
+                        }
+                        String name = model.path().getFileName().toString();
+                        String stem = name.replaceFirst("\\.[^.]*$", "");
+                        File chosen = pick(text("keyfile.create"), null, stem + ".keyx");
+                        if (chosen != null && model.isOpen()) {
+                            isHandedOn = true;
+                            model.addKeyFile(typed, chosen.toPath(), sheet::setError);
+                        }
+                    } finally {
+                        if (!isHandedOn) { // wrong, given up, or locked in the meantime
+                            Arrays.fill(typed, '\0');
+                        }
                     }
                 });
         open(sheet);
