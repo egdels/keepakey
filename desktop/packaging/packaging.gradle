@@ -253,6 +253,8 @@ if (isWindows) {
 } else if (!isMac) {
     tasks.register('portable', Tar) {
         from(tasks.named('appImage'))
+        from('packaging/portable') { into 'KeepAKey' }
+        useFileSystemPermissions() // else the programs inside cannot be started
         compression = Compression.GZIP
         archiveFileName = "KeepAKey-$appVersion-linux-${appArch}.tar.gz"
         destinationDirectory = layout.buildDirectory.dir('portable')

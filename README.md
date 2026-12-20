@@ -170,7 +170,7 @@ All but the last kind bring their own Java.
 |---|---|---|
 | Windows | `KeepAKey-…-windows-x86_64.msi` | `KeepAKey-…-windows-x86_64.zip`: start `KeepAKey.exe`, or `KeepAKey.bat` where .exe files of unknown origin may not be started |
 | macOS | `KeepAKey-…-macos-arm64.dmg` (Apple silicon), `…-macos-x86_64.dmg` (Intel) | – |
-| Linux | `keepakey_…_amd64.deb`, `…_arm64.deb` | `KeepAKey-…-linux-x86_64.tar.gz`, `…-linux-arm64.tar.gz`: start `KeepAKey/bin/KeepAKey` |
+| Linux | `keepakey_…_amd64.deb`, `…_arm64.deb` | `KeepAKey-…-linux-x86_64.tar.gz`, `…-linux-arm64.tar.gz`: start `KeepAKey/bin/KeepAKey`; `KeepAKey/menu-entry.sh` puts it into the menu, with its icon (`--remove` takes it out) |
 
 For a Java 25 or newer of one's own there is `KeepAKey-…-jar-<system>.zip`: the app's .jar files and
 JavaFX with its system libraries for that system, started by `KeepAKey.bat` or `keepakey.sh` with the
