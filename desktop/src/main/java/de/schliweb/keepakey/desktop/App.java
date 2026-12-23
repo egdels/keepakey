@@ -892,6 +892,9 @@ public class App extends Application implements Model.View {
         }
         addRow(box, text("notes"), Secret.plain(entry.notes()), false);
         addRow(box, text("previous"), entry.previousPassword(), true);
+        for (int i = 0; i < entry.attachments().size(); i++) {
+            addAttachment(box, entry, i, isFixed);
+        }
         if (entry.changed() != null) {
             box.getChildren().add(Sheet.label(text("changed", date(entry.changed())), "muted"));
         }
@@ -964,6 +967,46 @@ public class App extends Application implements Model.View {
         copy.setOnAction(e -> copy(name, value.text()));
         row.getChildren().add(copy);
         box.getChildren().add(new VBox(2, Sheet.label(name, "name"), row));
+    }
+
+    /** Not shown: what is attached may be a key. It can be saved where the user says. */
+    private void addAttachment(VBox box, Entry entry, int place, boolean isFixed) {
+        Entry.Attachment attachment = entry.attachments().get(place);
+        String name = fileName(attachment.name());
+        Label content = Sheet.label(text("attachment.is", name, size(attachment.size())));
+        content.setMaxWidth(Double.MAX_VALUE);
+        HBox.setHgrow(content, Priority.ALWAYS);
+        Button save = small("do.save", text("attachment.save", name));
+        save.setDisable(isFixed);
+        save.setOnAction(
+                e ->
+                        ask(
+                                text("attachment.title", name),
+                                text("attachment.text"),
+                                text("attachment.choose"),
+                                text("cancel"),
+                                () -> {
+                                    File chosen = pick(text("attachment.title", name), null, name);
+                                    if (chosen != null) {
+                                        model.saveAttachment(entry.id(), place, chosen.toPath());
+                                    }
+                                }));
+        HBox row = new HBox(8, content, save);
+        row.setAlignment(Pos.CENTER_LEFT);
+        box.getChildren().add(new VBox(2, Sheet.label(text("attachment"), "name"), row));
+    }
+
+    /** The name comes from the file: nothing in it may look like another name or lead elsewhere. */
+    static String fileName(String name) {
+        String plain = Entry.oneLine(name).replaceAll("[/\\\\:*?\"<>|]", "_").strip();
+        return plain.isEmpty() || plain.startsWith(".") ? text("attachment") + plain : plain;
+    }
+
+    private static String size(long bytes) {
+        if (bytes < 1000) {
+            return text("size.bytes", bytes);
+        }
+        return bytes < 1_000_000 ? text("size.kb", bytes / 1000.0) : text("size.mb", bytes / 1_000_000.0);
     }
 
     private static Button small(String name, String description) {

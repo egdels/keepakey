@@ -61,4 +61,11 @@
     <string name="version">Version %1$s\ngithub.com/egdels/keepakey/releases</string>
     <string name="key_file_set_software">The app has remembered the key file. This device has no security hardware, so it is less well protected here. Now enter the password. Once that works, delete the file from the phone.</string>
     <string name="quick_software">This device has no security hardware. Unlocking with fingerprint or face is less secure here.</string>
+    <string name="attachment">Attachment</string>
+    <string name="attachment_is">%1$s (%2$s)</string>
+    <string name="save">Save</string>
+    <string name="save_title">Save “%1$s”?</string>
+    <string name="save_text">The file will then lie unencrypted where you save it, readable by everyone and every app that gets there. Delete it there as soon as you no longer need it.</string>
+    <string name="saved">Saved.</string>
+    <string name="save_failed">Not saved. The app was locked meanwhile, or nothing can be written there.</string>
 </resources>

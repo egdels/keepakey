@@ -8,6 +8,7 @@ import java.util.List;
  *
  * @param previousPassword the last one before the present password, from the history; or empty
  * @param path the groups the entry is in, without the topmost, e.g. "Internet / E-Mail"
+ * @param attachments the files that lie with the entry; {@link Vault#attachment} hands one out
  * @param changed may be null
  */
 public record Entry(
@@ -20,7 +21,11 @@ public record Entry(
         String notes,
         String path,
         List<Extra> extras,
+        List<Attachment> attachments,
         Instant changed) {
+
+    /** A file that lies with the entry: its name as the database has it, and its size in bytes. */
+    public record Attachment(String name, long size) {}
 
     /** A field the user added; {@code hidden} like a password, and only then encrypted. */
     public record Extra(String name, Secret value, boolean hidden) {

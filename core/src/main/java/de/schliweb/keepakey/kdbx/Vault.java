@@ -521,11 +521,46 @@ public final class Vault {
                             follow(draft.notes(), byId, left),
                             one.path,
                             List.copyOf(extras),
+                            attachments(one.node),
                             changed(one.node)));
         }
         Collator collator = Collator.getInstance();
         result.sort((a, b) -> collator.compare(a.title(), b.title()));
         return result;
+    }
+
+    /** One that cannot be read counts as empty here; the file keeps it as it is. */
+    private List<Entry.Attachment> attachments(Node entry) {
+        List<Entry.Attachment> result = new ArrayList<>();
+        for (Node node : entry.children) {
+            if (node.name.equals("Binary")) {
+                long size = 0;
+                try {
+                    byte[] content = file.attached(node);
+                    size = content.length;
+                    Arrays.fill(content, (byte) 0);
+                } catch (KdbxException e) {
+                    // shown with nothing in it
+                }
+                result.add(new Entry.Attachment(node.text("Key"), size));
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    /**
+     * What is attached to an entry, by its place in {@link Entry#attachments}; to be overwritten
+     * after use. Null if there is no such entry or attachment any more.
+     */
+    public byte[] attachment(String id, int place) throws KdbxException {
+        Node entry = entry(id);
+        int at = 0;
+        for (Node node : entry == null ? List.<Node>of() : entry.children) {
+            if (node.name.equals("Binary") && at++ == place) {
+                return file.attached(node);
+            }
+        }
+        return null;
     }
 
     /** As links name it; or something no link can name. */

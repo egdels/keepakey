@@ -17,6 +17,7 @@ import java.nio.channels.SeekableByteChannel;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -1526,6 +1527,47 @@ final class Model {
                         } catch (IOException e) {
                             // then another name has to be chosen
                         }
+                    }
+                });
+    }
+
+    /**
+     * Writes what is attached to an entry where the user wants it. It is not encrypted there; only
+     * the user may read the file. A file of that name gives way: the user was asked where the name
+     * was chosen.
+     *
+     * @param place which of {@link Entry#attachments}
+     */
+    void saveAttachment(String id, int place, Path target) {
+        Vault from = vault;
+        if (from == null || busy) {
+            return;
+        }
+        run(
+                () -> {
+                    byte[] content = from.attachment(id, place);
+                    if (content == null) {
+                        throw new NoSuchFileException(target.toString());
+                    }
+                    try {
+                        Files.deleteIfExists(target);
+                        try (SeekableByteChannel out = createPrivate(target)) {
+                            ByteBuffer all = ByteBuffer.wrap(content);
+                            while (all.hasRemaining()) {
+                                out.write(all);
+                            }
+                        }
+                    } finally {
+                        Arrays.fill(content, (byte) 0);
+                    }
+                    return true;
+                },
+                (done, error) -> {
+                    view.refresh();
+                    if (error == null) {
+                        view.info(text("attachment.saved.title"), text("attachment.saved.text", target), () -> {});
+                    } else {
+                        view.problem(text("attachment.failed"));
                     }
                 });
     }

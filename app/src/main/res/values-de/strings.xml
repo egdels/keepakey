@@ -60,4 +60,11 @@
     <string name="version">Version %1$s\ngithub.com/egdels/keepakey/releases</string>
     <string name="key_file_set_software">Die App hat sich die Schlüsseldatei gemerkt. Dieses Gerät hat keinen Sicherheitschip, sie ist hier also schwächer geschützt. Gib jetzt das Passwort ein. Wenn das klappt, lösche die Datei vom Telefon.</string>
     <string name="quick_software">Dieses Gerät hat keinen Sicherheitschip. Das Entsperren mit Fingerabdruck oder Gesicht ist hier weniger sicher.</string>
+    <string name="attachment">Anhang</string>
+    <string name="attachment_is">%1$s (%2$s)</string>
+    <string name="save">Speichern</string>
+    <string name="save_title">„%1$s“ speichern?</string>
+    <string name="save_text">Die Datei liegt dann unverschlüsselt dort, wo du sie speicherst. Jeder und jede App, die dort hinkommt, kann sie lesen. Lösche sie dort, sobald du sie nicht mehr brauchst.</string>
+    <string name="saved">Gespeichert.</string>
+    <string name="save_failed">Nicht gespeichert. Die App wurde inzwischen gesperrt, oder dort lässt sich nichts schreiben.</string>
 </resources>

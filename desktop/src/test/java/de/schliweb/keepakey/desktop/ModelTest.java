@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -224,6 +225,54 @@ public class ModelTest {
 
     private void save() throws Exception {
         run(() -> model.save(view.editing));
+    }
+
+    @Test
+    public void anAttachmentIsSavedWhereTheUserSays() throws Exception {
+        for (String name : List.of("kdbx4_attachments", "kdbx3_attachments")) {
+            run(model::lock);
+            try (var in = ModelTest.class.getResourceAsStream("/" + name + ".kdbx")) {
+                Files.copy(in, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+            unlock(PASSWORD);
+            assertTrue(name, fx(() -> model.isOpen()));
+            view.said.clear();
+            Entry entry = entry(fx(() -> model.entries()), "Postfach");
+            List<String> names = entry.attachments().stream().map(Entry.Attachment::name).toList();
+            int place = names.indexOf("notiz.txt");
+            assertEquals(name, 10, entry.attachments().get(place).size());
+            Path target = file.resolveSibling(name + ".txt");
+            Files.writeString(target, "something else, and longer than what comes"); // the user said: replace it
+            run(() -> model.saveAttachment(entry.id(), place, target));
+            assertEquals(name, List.of(text("attachment.saved.title")), view.said);
+            assertEquals(name, "Schlüssel", Files.readString(target));
+            if (target.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+                assertEquals(name, "rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(target)));
+            }
+            view.said.clear();
+            // Nowhere to write, and nothing that is not there: said, and no file is left.
+            Path nowhere = file.resolveSibling("missing").resolve("a.txt");
+            run(() -> model.saveAttachment(entry.id(), place, nowhere));
+            Path none = file.resolveSibling(name + ".none");
+            run(() -> model.saveAttachment(entry.id(), names.size(), none));
+            assertEquals(name, List.of(text("attachment.failed"), text("attachment.failed")), view.said);
+            assertFalse(Files.exists(nowhere) || Files.exists(none));
+            // Once locked, nothing is handed out.
+            run(model::lock);
+            Files.delete(target);
+            run(() -> model.saveAttachment(entry.id(), place, target));
+            assertFalse(Files.exists(target));
+        }
+    }
+
+    @Test
+    public void theNameOfAnAttachmentLeadsNowhereElse() {
+        assertEquals("schlüssel.asc", App.fileName(" schlüssel.asc "));
+        assertEquals(".._.._etc_passwd".replaceFirst("^", text("attachment")), App.fileName("../../etc/passwd"));
+        assertEquals("C__a_b.txt", App.fileName("C:\\a\\b.txt"));
+        assertEquals(text("attachment"), App.fileName(""));
+        assertEquals(text("attachment") + ".ssh", App.fileName(".ssh"));
+        assertEquals("a\uFFFDcod.exe", App.fileName("a\u202Ecod.exe"));
     }
 
     @Test

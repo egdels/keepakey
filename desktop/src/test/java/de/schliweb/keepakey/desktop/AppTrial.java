@@ -65,7 +65,7 @@ public class AppTrial {
         pictures = Files.createDirectories(Path.of(System.getProperty("trial")));
         data = Files.createTempDirectory("trial");
         Path file = Files.createDirectories(data.resolve("Sync")).resolve("Beispiel.kdbx");
-        try (InputStream in = AppTrial.class.getResourceAsStream("/kdbx3_gzip.kdbx")) {
+        try (InputStream in = AppTrial.class.getResourceAsStream("/kdbx3_attachments.kdbx")) {
             Files.copy(in, file);
         }
         try {
@@ -137,6 +137,15 @@ public class AppTrial {
         press(text("show", text("password")));
         assertTrue(isShown("päßwörd ✓"));
         picture("entry");
+        // What is attached is named and can be saved, after a warning.
+        picked = file.resolveSibling("heraus.bin").toFile();
+        press(text("do.save"));
+        assertTrue(isShown(text("attachment.text")));
+        picture("attachment");
+        press(text("attachment.choose"));
+        assertTrue(isShown(text("attachment.saved.title")));
+        press(text("ok"));
+        assertTrue(Files.size(picked.toPath()) > 0);
         search("4711");
         assertTrue("hidden fields are not searched", isShown(text("nothing")));
         search("postf");

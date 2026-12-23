@@ -23,6 +23,7 @@ import android.os.Process;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.text.Editable;
+import android.text.format.Formatter;
 import android.text.TextWatcher;
 import android.view.KeyEvent;
 import android.view.View;
@@ -48,6 +49,7 @@ import de.schliweb.keepakey.kdbx.Vault;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.security.GeneralSecurityException;
 import java.text.DateFormat;
 import java.time.Instant;
@@ -68,6 +70,7 @@ import javax.crypto.Cipher;
 public final class MainActivity extends Activity {
     private static final int CHOOSE = 1;
     private static final int CHOOSE_KEY_FILE = 2;
+    private static final int SAVE_ATTACHMENT = 3;
 
     /** Any file may serve as a key file, but one this large was picked by mistake. */
     private static final int MAX_KEY_FILE = 16 << 20;
@@ -125,6 +128,11 @@ public final class MainActivity extends Activity {
 
     /** Null while locked. */
     private Vault vault;
+
+    /** The attachment a place is being chosen for: the entry's id and its place there; or null. */
+    private String savingOf;
+
+    private int savingPlace;
     private Adapter adapter;
     private long lockAt;
     private boolean started;
@@ -361,6 +369,10 @@ public final class MainActivity extends Activity {
         if (request == CHOOSE_KEY_FILE) {
             lock();
             useKeyFile(chosen);
+            return;
+        }
+        if (request == SAVE_ATTACHMENT) {
+            save(chosen);
             return;
         }
         int read = Intent.FLAG_GRANT_READ_URI_PERMISSION;
@@ -1175,6 +1187,9 @@ public final class MainActivity extends Activity {
             addField(fields, Entry.oneLine(extra.name()), extra.value(), extra.hidden());
         }
         addField(fields, getString(R.string.notes), Secret.plain(entry.notes()), false);
+        for (int i = 0; i < entry.attachments().size(); i++) {
+            addAttachment(fields, entry, i);
+        }
         findViewById(R.id.scroll).scrollTo(0, 0);
         show(R.id.detail_pane);
     }
@@ -1208,6 +1223,98 @@ public final class MainActivity extends Activity {
                     Toast.makeText(this, R.string.copied, Toast.LENGTH_LONG).show();
                 });
         fields.addView(field);
+    }
+
+    /** Not shown: what is attached may be a key. It can be saved where the user says. */
+    private void addAttachment(ViewGroup fields, Entry entry, int place) {
+        Entry.Attachment attachment = entry.attachments().get(place);
+        String name = fileName(attachment.name());
+        View field = getLayoutInflater().inflate(R.layout.field, fields, false);
+        field.<TextView>findViewById(R.id.field_name).setText(R.string.attachment);
+        String size = Formatter.formatShortFileSize(this, attachment.size());
+        field.<TextView>findViewById(R.id.field_value).setText(getString(R.string.attachment_is, name, size));
+        field.findViewById(R.id.field_show).setVisibility(View.GONE);
+        ImageButton save = field.findViewById(R.id.field_copy);
+        save.setImageResource(R.drawable.ic_save);
+        save.setContentDescription(getString(R.string.save) + ": " + name);
+        save.setOnClickListener(
+                v -> {
+                    touched();
+                    question =
+                            new AlertDialog.Builder(this)
+                                    .setTitle(getString(R.string.save_title, name))
+                                    .setMessage(R.string.save_text)
+                                    .setNegativeButton(R.string.cancel, null)
+                                    .setPositiveButton(
+                                            R.string.save, (dialog, which) -> choosePlace(entry.id(), place, name))
+                                    .create();
+                    question.show();
+                });
+        fields.addView(field);
+    }
+
+    /** The name comes from the file: nothing in it may look like another name or lead elsewhere. */
+    private String fileName(String name) {
+        String plain = Entry.oneLine(name).replace('/', '_').replace('\\', '_').trim();
+        return plain.isEmpty() || plain.startsWith(".") ? getString(R.string.attachment) + plain : plain;
+    }
+
+    private void choosePlace(String id, int place, String name) {
+        Intent intent =
+                new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/octet-stream")
+                        .putExtra(Intent.EXTRA_TITLE, name);
+        try {
+            startActivityForResult(intent, SAVE_ATTACHMENT);
+            isChoosing = true;
+            savingOf = id;
+            savingPlace = place;
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, R.string.save_failed, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Writes what was asked for to the place chosen. If the app locked meanwhile, nothing. */
+    private void save(Uri chosen) {
+        Vault from = vault;
+        String id = savingOf;
+        int place = savingPlace;
+        savingOf = null;
+        new Thread(
+                        () -> {
+                            boolean isSaved = false;
+                            byte[] content = null;
+                            try {
+                                content = from == null || id == null ? null : from.attachment(id, place);
+                                if (content != null) {
+                                    try (OutputStream out = getContentResolver().openOutputStream(chosen, "wt")) {
+                                        if (out == null) {
+                                            throw new FileNotFoundException();
+                                        }
+                                        out.write(content);
+                                    }
+                                    isSaved = true;
+                                }
+                            } catch (IOException | KdbxException | RuntimeException e) {
+                                // said below; locked meanwhile, or the place takes nothing
+                            } finally {
+                                if (content != null) {
+                                    Arrays.fill(content, (byte) 0);
+                                }
+                            }
+                            if (!isSaved) {
+                                try {
+                                    DocumentsContract.deleteDocument(getContentResolver(), chosen);
+                                } catch (IOException | RuntimeException e) {
+                                    // an empty file may stay
+                                }
+                            }
+                            int message = isSaved ? R.string.saved : R.string.save_failed;
+                            runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
+                        },
+                        "save attachment")
+                .start();
     }
 
     /** In lines, as notes have them; what is copied stays as it is. */

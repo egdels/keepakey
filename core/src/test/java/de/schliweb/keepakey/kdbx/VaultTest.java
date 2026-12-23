@@ -18,9 +18,11 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
@@ -886,6 +888,40 @@ public class VaultTest {
         Extra full = new Extra(empty.name(), "voll", empty.hidden());
         vault.update(entry.id(), with(draft, draft.password().text(), "", List.of(full)), NOW);
         assertEquals(List.of(full), entry(again(vault), "Zum Papierkorb").extras());
+    }
+
+    @Test
+    public void attachmentsAreNamedAndHandedOut() throws Exception {
+        byte[] large = new byte[256 * 20];
+        for (int i = 0; i < large.length; i++) {
+            large[i] = (byte) i;
+        }
+        for (String name : List.of("kdbx4_attachments", "kdbx3_attachments")) {
+            Vault modern = vault(name);
+            modern.modernise();
+            for (Vault vault : List.of(vault(name), again(vault(name)), again(modern))) {
+                Entry entry = entry(vault, "Postfach");
+                Map<String, byte[]> found = new HashMap<>();
+                for (int i = 0; i < entry.attachments().size(); i++) {
+                    Entry.Attachment one = entry.attachments().get(i);
+                    byte[] content = vault.attachment(entry.id(), i);
+                    assertEquals(name + " " + one.name(), one.size(), content.length);
+                    found.put(one.name(), content);
+                }
+                // what an old state of the entry has attached is not the entry's
+                assertEquals(name, name.startsWith("kdbx3") ? 3 : 2, found.size());
+                assertArrayEquals(name, large, found.get("daten.bin"));
+                assertEquals(name, "Schlüssel", new String(found.get("notiz.txt"), StandardCharsets.UTF_8));
+                if (name.startsWith("kdbx3")) {
+                    assertEquals("innen", new String(found.get("innen.txt"), StandardCharsets.UTF_8));
+                }
+                assertNull(vault.attachment(entry.id(), found.size()));
+                assertNull(vault.attachment(entry.id(), -1));
+                assertNull(vault.attachment("nichts", 0));
+                long others = vault.entries().stream().filter(e -> !e.attachments().isEmpty()).count();
+                assertEquals(name, 1, others);
+            }
+        }
     }
 
     @Test

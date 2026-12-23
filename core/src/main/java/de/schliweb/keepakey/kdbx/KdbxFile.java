@@ -594,6 +594,43 @@ final class KdbxFile {
         }
     }
 
+    /**
+     * What one {@code Binary} of an entry holds, to be overwritten after use; empty if the file
+     * does not have what it names.
+     */
+    byte[] attached(Node binary) throws KdbxException {
+        return named(
+                () -> {
+                    Node value = binary.child("Value");
+                    if (value == null) {
+                        return new byte[0];
+                    }
+                    String ref = value.attributes.get("Ref");
+                    if (ref == null) {
+                        return attachment(value);
+                    }
+                    Node meta = root.child("Meta");
+                    Node old = meta == null ? null : meta.child("Binaries");
+                    for (Node node : old == null ? List.<Node>of() : old.children) {
+                        if (ref.equals(node.attributes.get("ID"))) {
+                            return attachment(node);
+                        }
+                    }
+                    int number = 0;
+                    for (Field field : inner.list) {
+                        if (field.id == INNER_ATTACHMENT && ref.equals("" + number++)) {
+                            byte[] content = field.content();
+                            try {
+                                return Arrays.copyOfRange(content, 1, content.length);
+                            } finally {
+                                Arrays.fill(content, (byte) 0);
+                            }
+                        }
+                    }
+                    return new byte[0];
+                });
+    }
+
     /** The attachments of every entry and old state, in the order of the document. */
     List<String> attachments() throws KdbxException {
         return named(

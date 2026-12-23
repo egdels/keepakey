@@ -6,6 +6,9 @@ network access. GPLv3.
 - **Android** (9 and newer): finds, shows and copies. It only reads and never changes the file.
 - **Desktop** (Windows, Linux, macOS): also creates databases and changes entries, the master password and the key file.
 
+Files attached to an entry are named there and can be saved to a place you choose, after a warning:
+there the file is no longer encrypted. The apps do not show what is in them and cannot add or remove them.
+
 KDBX 3.1, 4.0 and 4.1 with a password and optionally a key file; no `.kdb`, no Twofish. What it protects against and what not is in the
 [security concept](SECURITY-CONCEPT.md), how to report a hole in [SECURITY.md](SECURITY.md). KeepAKey is an independent project and has nothing to do with the makers of KeePass.
 
@@ -26,8 +29,9 @@ Java is more than half a year old.
   The build fails if that changes, or if a library it downloads does not have the recorded checksum.
 - **No network.** The Android app does not even have the permission. The desktop app has no network
   code, though no system enforces that there. Another program copies the file, e.g. SambaLite.
-- **Never lose anything.** Elements the app does not know (attachments, icons, tags, settings of
-  other programs) are kept and written back. A file stays in the format it has until you convert it.
+- **Never lose anything.** Elements the app does not know (icons, tags, settings of other programs)
+  are kept and written back, and so is everything attached. A file stays in the format it has until
+  you convert it.
 - Simple to use comes right after safe: few buttons, no settings page.
 
 ## Android
